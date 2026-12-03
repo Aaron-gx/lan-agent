@@ -1,0 +1,9 @@
+*.exe
+*.log
+agent_token.txt
+client_token.txt
+agent_audit.log
+gui_last.txt
+shots/
+*.o
+*.obj

@@ -1,0 +1,110 @@
+# LAN Agent
+
+**局域网 / 公网远程查看与调试工具** —— 单文件 exe、零依赖、免安装、双击即用、删文件夹即彻底清除。
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-Windows%207%2B-blue)
+![Size](https://img.shields.io/badge/agent%20size-~45KB-success)
+
+## 这是什么
+
+一个极简的远程运维 Agent：在目标电脑上双击运行，你就能从另一台机器（局域网或公网）查看它的环境、读文件、搜代码、看进程、截图、执行白名单命令。
+
+**为 AI 辅助调试而生**：让 Claude/Cursor 等 AI 助手直接"看到"另一台机器的编译报错和运行日志，不用来回截图复制。
+
+## 特性
+
+- **单文件、零依赖** —— 目标机只需一个 45KB 的 exe（.NET Framework 4.0，Win7+ 自带），不装服务、不写注册表，删文件夹即彻底清除
+- **双模式** —— 局域网直连（`--mode lan`，默认）/ 公网反向隧道（`--mode tunnel`，穿透 NAT）
+- **协议极简** —— 隧道模式为纯 HTTP 字节透传，天然兼容各种代理/隧道环境
+- **默认安全** —— 令牌鉴权 + 命令白名单 + 全量审计日志；不加开关时**完全只读**
+- **编码自愈** —— UTF-8 / GB18030 自动探测，中文源码/日志不乱码
+- **带 GUI** —— 可选的图形客户端（目录浏览/文件预览/搜索/截图/执行）
+
+## 快速开始
+
+### 编译（只需 Windows 自带编译器，无需装 VS）
+
+```cmd
+cd agent-cs
+build.bat
+```
+
+产出 `LANAgent.exe`（~45KB）、`LANClient.exe`、`LANGui.exe`。
+
+### 局域网模式
+
+**目标机**：
+```cmd
+LANAgent.exe --allow-exec
+```
+
+**你的机器**：
+```cmd
+LANClient.exe --host 192.168.1.101 --token <目标机窗口显示的令牌> info
+LANClient.exe --host 192.168.1.101 --token xxx tail "D:\build.log" -n 60
+```
+
+### 公网模式（穿透 NAT，跨网段）
+
+1. 在一台有公网 IP 的服务器上启动中转：
+   ```bash
+   python3 relay-server/relay.py --port 8800 --key <随机生成一个长密钥>
+   ```
+2. 目标机（任何能上网的地方）：
+   ```cmd
+   LANAgent.exe --mode tunnel --relay <服务器IP>:8800 --relay-key <同一个密钥> --allow-exec
+   ```
+3. 你（任何地方）：
+   ```cmd
+   curl "http://<服务器IP>:8800/a/<目标机注册名>/info?token=<目标机令牌>"
+   ```
+
+**实测性能**：跨公网端到端延迟 ~76ms（中位），10 并发无失败。
+
+## 支持的操作
+
+| 操作 | 说明 | 需要开关 |
+|---|---|---|
+| `info` | 主机名/系统/磁盘/Python | 只读 |
+| `ls` | 列目录 | 只读 |
+| `read` | 读文件（offset/limit 分段） | 只读 |
+| `grep` | 递归正则搜索（可按扩展名过滤） | 只读 |
+| `head` / `tail` | 看文件头/尾 N 行（排查编译报错神器） | 只读 |
+| `processes` | 进程列表（可过滤） | 只读 |
+| `screenshot` | 全屏截图（多显示器） | 只读 |
+| `exec` | 执行命令（22 个白名单程序） | `--allow-exec` |
+| `write` | 写文件（覆盖前自动备份） | `--allow-write` |
+
+## 安全设计
+
+| 层 | 机制 |
+|---|---|
+| 鉴权 | 每台目标机独立令牌，常量时间比较 |
+| 命令 | 白名单精确匹配（python/git/cmd 等 22 个），`del`/`format` 被拒 |
+| 审计 | 所有操作记录 时间/IP/动作/参数 到 `agent_audit.log` |
+| 写入 | 覆盖前自动备份 `.bak_yyyyMMdd_HHMMSS` |
+| 网络 | 默认只监听局域网；隧道模式下目标机是**主动连出**，不需要在目标机开端口 |
+
+> ⚠️ 本工具仅供**自有或获授权设备**的运维调试使用，请勿用于未授权访问。
+
+## 目录结构
+
+```
+agent-cs\       C# 版服务端+客户端+GUI（推荐，单文件零依赖）
+relay-server\   公网中转服务（Python 3，单文件，systemd 部署见 docs）
+python\         Python 版 Agent（协议与 C# 版 100% 兼容，可互换使用）
+poc\            技术验证源码（TcpListener 免管理员权限、C# 截图等）
+docs\           完整使用手册
+```
+
+## 设计取舍
+
+- **为什么 C# 而不是 Go/Rust**：目标机只需 .NET 4.0（Win7+ 自带），编译用 Windows 自带 csc，零工具链依赖
+- **为什么手写 HTTP 而不用 HttpListener**：`HttpListener` 的 URL ACL 需要管理员权限，违背"双击即用"；`TcpListener` 实测普通用户即可
+- **为什么隧道用裸 HTTP 透传**：长度帧协议会被某些代理/TLS 隧道重排字节；HTTP 语义天然免疫
+- **为什么不用 PyInstaller**：自解压包体积大（25MB vs 45KB）、启动慢、国内杀软误报率高
+
+## License
+
+[MIT](LICENSE)
