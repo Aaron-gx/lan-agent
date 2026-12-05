@@ -1,9 +1,29 @@
+# 编译产物（用 GitHub Releases 发布，不提交二进制）
 *.exe
-*.log
+*.pdb
+*.dll
+build_log.txt
+
+# 运行时生成（可能含令牌/机器信息）
 agent_token.txt
 client_token.txt
 agent_audit.log
 gui_last.txt
+jobs/
 shots/
-*.o
-*.obj
+*.bak_*
+
+# 本地真实配置：含真实 relay 地址与密钥，绝不提交
+LOCAL.md
+*.local.md
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Windows 杂项
+nul
+Thumbs.db
+desktop.ini
+.DS_Store

@@ -3,18 +3,19 @@
 //
 //  与 Python 版 client.py 输出格式逐字对齐，方便直接替换。
 //  用法:
-//    LANClient.exe --host 192.168.1.100 --token xxx info
-//    LANClient.exe --host 192.168.1.100 --token xxx ls "D:\"
-//    LANClient.exe --host 192.168.1.100 --token xxx read "D:\a.c" --limit 50
-//    LANClient.exe --host 192.168.1.100 --token xxx grep "D:\" pattern --ext c
-//    LANClient.exe --host 192.168.1.100 --token xxx tail "D:\build.log" -n 40
-//    LANClient.exe --host 192.168.1.100 --token xxx ps iar
-//    LANClient.exe --host 192.168.1.100 --token xxx shot screen.png
-//    LANClient.exe --host 192.168.1.100 --token xxx sh python --version
+//    LANClient.exe --host 10.7.80.21 --token xxx info
+//    LANClient.exe --host 10.7.80.21 --token xxx ls "D:\"
+//    LANClient.exe --host 10.7.80.21 --token xxx read "D:\a.c" --limit 50
+//    LANClient.exe --host 10.7.80.21 --token xxx grep "D:\" pattern --ext c
+//    LANClient.exe --host 10.7.80.21 --token xxx tail "D:\build.log" -n 40
+//    LANClient.exe --host 10.7.80.21 --token xxx ps iar
+//    LANClient.exe --host 10.7.80.21 --token xxx shot screen.png
+//    LANClient.exe --host 10.7.80.21 --token xxx sh python --version
 // ============================================================================
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -36,7 +37,7 @@ namespace LanAgent
             try { Console.OutputEncoding = Encoding.UTF8; } catch { }
 
             // ---- 全局参数 ----
-            string host = null, token = "", savePath = "";
+            string host = null, token = "", savePath = "", agent = null;
             int port = DEFAULT_PORT;
             bool raw = false;
 
@@ -47,6 +48,7 @@ namespace LanAgent
                 if (a == "--host" && i + 1 < args.Length) { host = args[++i]; continue; }
                 if (a == "--port" && i + 1 < args.Length) { port = int.Parse(args[++i]); continue; }
                 if (a == "--token" && i + 1 < args.Length) { token = args[++i]; continue; }
+                if ((a == "--agent" || a == "--name") && i + 1 < args.Length) { agent = args[++i]; continue; }
                 if (a == "--raw") { raw = true; continue; }
                 if (a == "--save" && i + 1 < args.Length) { savePath = args[++i]; continue; }
                 if (a == "--help" || a == "-h") { Usage(); return 0; }
@@ -55,6 +57,10 @@ namespace LanAgent
 
             if (host == null) { Console.Error.WriteLine("错误: 缺少 --host"); Usage(); return 2; }
             if (i >= args.Length) { Console.Error.WriteLine("错误: 缺少子命令"); Usage(); return 2; }
+
+            // 公网模式：--host 填 relay 地址，--agent 填目标机注册名
+            if (!string.IsNullOrEmpty(agent))
+                HttpUtil.Prefix = "/a/" + Uri.EscapeDataString(agent);
 
             string cmd = args[i++].ToLowerInvariant();
 
@@ -79,6 +85,22 @@ namespace LanAgent
                     case "ps": return CmdPs(host, port, token, args, i);
                     case "shot": return CmdShot(host, port, token, args, i);
                     case "sh": return CmdSh(host, port, token, args, i);
+
+                    // ---- v2.1 ----
+                    case "get": return CmdGet(host, port, token, args, i);
+                    case "put": return CmdPut(host, port, token, args, i);
+                    case "job": return CmdJob(host, port, token, args, i);
+                    case "jobout": return CmdJobOut(host, port, token, args, i);
+                    case "jobs": return CmdJobs(host, port, token);
+                    case "kill": return CmdKill(host, port, token, args, i);
+                    case "clip": return CmdClip(host, port, token, args, i);
+                    case "win": return CmdWin(host, port, token, args, i);
+                    case "focus": return CmdFocus(host, port, token, args, i);
+                    case "mouse": return CmdMouse(host, port, token, args, i);
+                    case "type": return CmdType(host, port, token, args, i);
+                    case "paste": return CmdPaste(host, port, token, args, i);
+                    case "hash": return CmdHash(host, port, token, args, i);
+                    case "net": return CmdNet(host, port, token);
                     default:
                         Console.Error.WriteLine("未知子命令: " + cmd);
                         Usage();
@@ -99,6 +121,8 @@ namespace LanAgent
             Console.WriteLine("全局参数:");
             Console.WriteLine("  --host <ip>      目标机器 IP（必填）");
             Console.WriteLine("  --port <n>       端口（默认 8765）");
+            Console.WriteLine("  --agent <name>   公网模式：填 relay 地址 + 目标机注册名");
+            Console.WriteLine("                   例: --host relay.example.com --port 8800 --agent j504-18");
             Console.WriteLine("  --token <t>      访问令牌（或 LAN_AGENT_TOKEN / client_token.txt）");
             Console.WriteLine("  --raw            输出原始 JSON");
             Console.WriteLine("  --save <file>    把 JSON 保存到文件");
@@ -113,6 +137,22 @@ namespace LanAgent
             Console.WriteLine("  ps [filter]                  进程列表");
             Console.WriteLine("  shot [out.png] [--width 1600]");
             Console.WriteLine("  sh <命令...> [--cwd dir] [--timeout 120]");
+            Console.WriteLine();
+            Console.WriteLine("v2.1 新增:");
+            Console.WriteLine("  get <远端路径> [本地文件] [--resume]     分块下载（断点续传）");
+            Console.WriteLine("  put <本地文件> <远端路径> [--resume]     分块上传（断点续传）");
+            Console.WriteLine("  hash <远端路径> [--algo sha1|md5|sha256]");
+            Console.WriteLine("  net                                     网卡列表（标注虚拟网卡）");
+            Console.WriteLine("  job <命令...>                           异步启动（不受 120s 限制）");
+            Console.WriteLine("  jobout <id> [--stderr]                  边跑边看输出");
+            Console.WriteLine("  jobs                                    作业列表");
+            Console.WriteLine("  kill <id>                               终止作业（整棵进程树）");
+            Console.WriteLine("  clip [文本]                             读/写远端剪贴板");
+            Console.WriteLine("  win [关键字]                            窗口列表");
+            Console.WriteLine("  focus <标题关键字> | --hwnd <N>          切换前台窗口");
+            Console.WriteLine("  mouse <x> <y> [--click|--double|--right]");
+            Console.WriteLine("  type <文本>                             仅 ASCII");
+            Console.WriteLine("  paste <文本>                            支持中文（走剪贴板）");
         }
 
         // ---------------------------------------------------------------- 令牌
@@ -458,6 +498,431 @@ namespace LanAgent
                 Console.WriteLine("返回码 " + J.Int(d, "returncode") + "  耗时 " + J.Str(d, "elapsed_s") + "s");
             else
                 Console.WriteLine(J.Str(d, "error", "未知错误"));
+            return 0;
+        }
+
+        // ================================================================
+        //  v2.1 新增子命令
+        // ================================================================
+        static Dictionary<string, object> GetEnv(string host, int port, string token,
+                                                 string op, Dictionary<string, string> prm)
+        {
+            return HttpUtil.ParseEnvelope(HttpUtil.Get(host, port, op, prm, token));
+        }
+
+        static Dictionary<string, object> PostJson(string host, int port, string token,
+                                                   string op, string json)
+        {
+            return HttpUtil.ParseEnvelope(HttpUtil.Post(host, port, op, json, token));
+        }
+
+        static long StrToLong(string s, long def)
+        {
+            long r;
+            return long.TryParse(s, out r) ? r : def;
+        }
+
+        // ---------------------------------------------------------------- get
+        static int CmdGet(string host, int port, string token, string[] args, int i)
+        {
+            if (i >= args.Length) { Console.Error.WriteLine("错误: get 需要远端路径"); return 2; }
+            string remote = args[i++];
+            string local = (i < args.Length && !args[i].StartsWith("--")) ? args[i++] : null;
+
+            bool resume = false;
+            for (; i < args.Length; i++) if (args[i] == "--resume") resume = true;
+
+            if (string.IsNullOrEmpty(local)) local = Path.GetFileName(remote.Replace('/', '\\'));
+            if (string.IsNullOrEmpty(local)) local = "download.bin";
+
+            long start = 0;
+            if (resume && File.Exists(local)) start = new FileInfo(local).Length;
+
+            long offset = start, total = -1;
+            var fs = new FileStream(local, start > 0 ? FileMode.Append : FileMode.Create,
+                                    FileAccess.Write, FileShare.None);
+            try
+            {
+                while (true)
+                {
+                    var prm = new Dictionary<string, string>();
+                    prm["path"] = remote;
+                    prm["offset"] = offset.ToString();
+
+                    var r = HttpUtil.Get(host, port, "download", prm, token, 600000);
+                    if (r.Status != 200)
+                    {
+                        Console.Error.WriteLine("下载失败 HTTP " + r.Status + ": " + r.Text.Trim());
+                        return 1;
+                    }
+
+                    total = r.HeaderLong("X-Total-Size", total);
+                    string eof = r.Header("X-Eof");
+
+                    if (r.Body.Length > 0) fs.Write(r.Body, 0, r.Body.Length);
+                    offset += r.Body.Length;
+
+                    if (total > 0)
+                        Console.Write("\r  " + HumanSize.Format(offset) + " / " + HumanSize.Format(total)
+                            + "  " + (offset * 100 / total) + "%          ");
+
+                    if (eof == "1" || r.Body.Length == 0) break;
+                }
+            }
+            finally { fs.Close(); }
+
+            Console.WriteLine();
+            Console.WriteLine("已保存 " + local + "  " + HumanSize.Format(offset));
+
+            try
+            {
+                var h = GetEnv(host, port, token, "hash", new Dictionary<string, string> { { "path", remote } });
+                if (J.Bool(h, "ok"))
+                    Console.WriteLine("远端 SHA1 " + J.Str(J.Obj(h["result"]), "hash", ""));
+            }
+            catch { }
+            return 0;
+        }
+
+        // ---------------------------------------------------------------- put
+        static int CmdPut(string host, int port, string token, string[] args, int i)
+        {
+            if (i + 1 >= args.Length)
+            {
+                Console.Error.WriteLine("错误: put <本地文件> <远端路径> [--resume]");
+                return 2;
+            }
+            string local = args[i++];
+            string remote = args[i++];
+            bool resume = false;
+            for (; i < args.Length; i++) if (args[i] == "--resume") resume = true;
+
+            if (!File.Exists(local)) { Console.Error.WriteLine("本地文件不存在: " + local); return 2; }
+
+            long size = new FileInfo(local).Length;
+            long offset = 0;
+
+            if (resume)
+            {
+                try
+                {
+                    var h = GetEnv(host, port, token, "hash",
+                                   new Dictionary<string, string> { { "path", remote } });
+                    if (J.Bool(h, "ok"))
+                        offset = StrToLong(J.Str(J.Obj(h["result"]), "size", "0"), 0);
+                }
+                catch { }
+                if (offset > size) offset = 0;
+                if (offset > 0) Console.WriteLine("续传：从 " + HumanSize.Format(offset) + " 开始");
+            }
+
+            const int CHUNK = 4 * 1024 * 1024;
+            byte[] buf = new byte[CHUNK];
+
+            using (var fs = new FileStream(local, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                fs.Seek(offset, SeekOrigin.Begin);
+                while (offset < size)
+                {
+                    int n = (int)Math.Min((long)CHUNK, size - offset);
+                    int got = 0;
+                    while (got < n)
+                    {
+                        int r = fs.Read(buf, got, n - got);
+                        if (r <= 0) break;
+                        got += r;
+                    }
+                    if (got <= 0) break;
+
+                    byte[] chunk = new byte[got];
+                    Array.Copy(buf, chunk, got);
+
+                    bool final = offset + got >= size;
+                    var prm = new Dictionary<string, string>();
+                    prm["path"] = remote;
+                    prm["offset"] = offset.ToString();
+                    prm["final"] = final ? "1" : "0";
+
+                    var r2 = HttpUtil.PostRaw(host, port, "upload", prm, chunk, token);
+                    if (r2.Status != 200)
+                    {
+                        Console.Error.WriteLine();
+                        Console.Error.WriteLine("上传失败 HTTP " + r2.Status + ": " + r2.Text.Trim());
+                        return 1;
+                    }
+
+                    offset += got;
+                    Console.Write("\r  " + HumanSize.Format(offset) + " / " + HumanSize.Format(size)
+                        + "  " + (size == 0 ? 100 : offset * 100 / size) + "%          ");
+                    if (final) break;
+                }
+            }
+
+            Console.WriteLine();
+            Console.WriteLine("已上传 " + remote + "  " + HumanSize.Format(offset));
+
+            try
+            {
+                var h = GetEnv(host, port, token, "hash", new Dictionary<string, string> { { "path", remote } });
+                if (J.Bool(h, "ok"))
+                    Console.WriteLine("远端 SHA1 " + J.Str(J.Obj(h["result"]), "hash", ""));
+                Console.WriteLine("本地 SHA1 " + HashUtil.OfFile(local, "sha1"));
+            }
+            catch { }
+            return 0;
+        }
+
+        // ---------------------------------------------------------------- job / jobs / jobout / kill
+        static int CmdJob(string host, int port, string token, string[] args, int i)
+        {
+            var parts = new List<string>();
+            for (; i < args.Length; i++) parts.Add(args[i]);
+            if (parts.Count == 0) { Console.Error.WriteLine("错误: job 需要命令"); return 2; }
+
+            var jw = JsonWriter.Object();
+            jw.Val("cmd", string.Join(" ", parts.ToArray()));
+            jw.EndObj();
+
+            var res = PostJson(host, port, token, "job", jw.ToString());
+            if (!J.Bool(res, "ok")) { PrintErr(res); return 1; }
+
+            var d = J.Obj(res["result"]);
+            string id = J.Str(d, "id");
+            Console.WriteLine("作业已启动  id=" + id + "  pid=" + J.Int(d, "pid"));
+            Console.WriteLine("查看输出: jobout " + id);
+            return 0;
+        }
+
+        static int CmdJobOut(string host, int port, string token, string[] args, int i)
+        {
+            if (i >= args.Length) { Console.Error.WriteLine("错误: jobout <id> [--stderr]"); return 2; }
+            string id = args[i++];
+            bool stderr = false;
+            for (; i < args.Length; i++) if (args[i] == "--stderr") stderr = true;
+
+            long off = 0;
+            int guard = 0;
+            while (true)
+            {
+                var prm = new Dictionary<string, string>();
+                prm["id"] = id;
+                prm["offset"] = off.ToString();
+                prm["stderr"] = stderr ? "1" : "0";
+
+                var res = GetEnv(host, port, token, "job", prm);
+                if (!J.Bool(res, "ok")) { PrintErr(res); return 1; }
+                var d = J.Obj(res["result"]);
+
+                string content = J.Str(d, "content", "");
+                if (content.Length > 0) Console.Write(content);
+
+                off = StrToLong(J.Str(d, "offset", "0"), off);
+
+                bool running = J.Bool(d, "running");
+                bool eof = J.Bool(d, "eof");
+                if (!running && eof) break;
+                if (!running && content.Length == 0) break;
+                if (++guard > 7200) break;
+
+                System.Threading.Thread.Sleep(running ? 800 : 200);
+            }
+            Console.WriteLine();
+            return 0;
+        }
+
+        static int CmdJobs(string host, int port, string token)
+        {
+            var res = GetEnv(host, port, token, "jobs", null);
+            if (!J.Bool(res, "ok")) { PrintErr(res); return 1; }
+            var d = J.Obj(res["result"]);
+
+            Console.WriteLine("作业目录: " + J.Str(d, "dir", "") + "  共 " + J.Int(d, "count") + " 个");
+            Console.WriteLine(SEP);
+            object arr;
+            if (d.TryGetValue("jobs", out arr) && arr is List<object>)
+            {
+                foreach (var o in (List<object>)arr)
+                {
+                    var j = J.Obj(o);
+                    string state = J.Bool(j, "running") ? "运行中"
+                                 : (J.Bool(j, "killed") ? "已杀" : "已结束(" + J.Str(j, "returncode", "?") + ")");
+                    Console.WriteLine(J.Str(j, "id") + "  " + state + "  " + J.Str(j, "elapsed_s") + "s  "
+                        + J.Str(j, "argv", ""));
+                }
+            }
+            return 0;
+        }
+
+        static int CmdKill(string host, int port, string token, string[] args, int i)
+        {
+            if (i >= args.Length) { Console.Error.WriteLine("错误: kill <id>"); return 2; }
+            var jw = JsonWriter.Object();
+            jw.Val("id", args[i]);
+            jw.EndObj();
+            var res = PostJson(host, port, token, "job_kill", jw.ToString());
+            if (!J.Bool(res, "ok")) { PrintErr(res); return 1; }
+            Console.WriteLine("已终止 " + args[i]);
+            return 0;
+        }
+
+        // ---------------------------------------------------------------- 控制类
+        static int CmdClip(string host, int port, string token, string[] args, int i)
+        {
+            if (i < args.Length)
+            {
+                var jw = JsonWriter.Object();
+                jw.Val("text", string.Join(" ", args, i, args.Length - i));
+                jw.EndObj();
+                var r1 = PostJson(host, port, token, "clipboard", jw.ToString());
+                if (!J.Bool(r1, "ok")) { PrintErr(r1); return 1; }
+                Console.WriteLine("已写入剪贴板 " + J.Int(J.Obj(r1["result"]), "length") + " 字符");
+                return 0;
+            }
+
+            var r = GetEnv(host, port, token, "clipboard", null);
+            if (!J.Bool(r, "ok")) { PrintErr(r); return 1; }
+            var d = J.Obj(r["result"]);
+            Console.WriteLine("剪贴板（" + J.Int(d, "length") + " 字符）:");
+            Console.WriteLine(SEP);
+            Console.WriteLine(J.Str(d, "text", ""));
+            return 0;
+        }
+
+        static int CmdWin(string host, int port, string token, string[] args, int i)
+        {
+            var prm = new Dictionary<string, string>();
+            if (i < args.Length) prm["filter"] = args[i];
+
+            var r = GetEnv(host, port, token, "windows", prm);
+            if (!J.Bool(r, "ok")) { PrintErr(r); return 1; }
+            var d = J.Obj(r["result"]);
+
+            Console.WriteLine("窗口（" + J.Int(d, "count") + " 个）");
+            Console.WriteLine(SEP);
+            object arr;
+            if (d.TryGetValue("windows", out arr) && arr is List<object>)
+            {
+                foreach (var o in (List<object>)arr)
+                {
+                    var w = J.Obj(o);
+                    Console.WriteLine((J.Bool(w, "foreground") ? "* " : "  ")
+                        + J.Str(w, "hwnd") + "  " + J.Str(w, "process", "").PadRight(16)
+                        + J.Str(w, "title", ""));
+                }
+            }
+            return 0;
+        }
+
+        static int CmdFocus(string host, int port, string token, string[] args, int i)
+        {
+            if (i >= args.Length) { Console.Error.WriteLine("错误: focus <窗口标题关键字> 或 --hwnd N"); return 2; }
+            var jw = JsonWriter.Object();
+            if (args[i] == "--hwnd" && i + 1 < args.Length) jw.Val("hwnd", long.Parse(args[i + 1]));
+            else jw.Val("title", string.Join(" ", args, i, args.Length - i));
+            jw.EndObj();
+
+            var res = PostJson(host, port, token, "focus", jw.ToString());
+            if (!J.Bool(res, "ok")) { PrintErr(res); return 1; }
+            var d = J.Obj(res["result"]);
+            Console.WriteLine("已聚焦: " + J.Str(d, "title", "") + "  (hwnd " + J.Str(d, "hwnd") + ")");
+            return 0;
+        }
+
+        static int CmdMouse(string host, int port, string token, string[] args, int i)
+        {
+            if (i + 1 >= args.Length) { Console.Error.WriteLine("错误: mouse <x> <y> [--click|--double|--right]"); return 2; }
+            int x = int.Parse(args[i++]);
+            int y = int.Parse(args[i++]);
+            string action = "move";
+            for (; i < args.Length; i++)
+            {
+                if (args[i] == "--click") action = "click";
+                else if (args[i] == "--double") action = "double";
+                else if (args[i] == "--right") action = "right";
+            }
+
+            var jw = JsonWriter.Object();
+            jw.Val("action", action);
+            jw.Val("x", x);
+            jw.Val("y", y);
+            jw.EndObj();
+
+            var res = PostJson(host, port, token, "input", jw.ToString());
+            if (!J.Bool(res, "ok")) { PrintErr(res); return 1; }
+            Console.WriteLine("已执行 " + action + " @ " + x + "," + y);
+            return 0;
+        }
+
+        static int CmdType(string host, int port, string token, string[] args, int i)
+        {
+            if (i >= args.Length) { Console.Error.WriteLine("错误: type <文本>"); return 2; }
+            string text = string.Join(" ", args, i, args.Length - i);
+
+            var jw = JsonWriter.Object();
+            jw.Val("action", "type");
+            jw.Val("text", text);
+            jw.EndObj();
+
+            var res = PostJson(host, port, token, "input", jw.ToString());
+            if (!J.Bool(res, "ok")) { PrintErr(res); return 1; }
+            Console.WriteLine("已输入 " + text.Length + " 字符");
+            return 0;
+        }
+
+        static int CmdPaste(string host, int port, string token, string[] args, int i)
+        {
+            if (i >= args.Length) { Console.Error.WriteLine("错误: paste <文本>"); return 2; }
+            string text = string.Join(" ", args, i, args.Length - i);
+
+            var jw = JsonWriter.Object();
+            jw.Val("text", text);
+            jw.EndObj();
+
+            var res = PostJson(host, port, token, "paste", jw.ToString());
+            if (!J.Bool(res, "ok")) { PrintErr(res); return 1; }
+            Console.WriteLine("已粘贴 " + text.Length + " 字符");
+            return 0;
+        }
+
+        static int CmdHash(string host, int port, string token, string[] args, int i)
+        {
+            if (i >= args.Length) { Console.Error.WriteLine("错误: hash <远端路径> [--algo sha1|md5|sha256]"); return 2; }
+            string path = args[i++];
+            string algo = "sha1";
+            for (; i < args.Length; i++) if (args[i] == "--algo" && i + 1 < args.Length) algo = args[++i];
+
+            var prm = new Dictionary<string, string>();
+            prm["path"] = path;
+            prm["algo"] = algo;
+
+            var r = GetEnv(host, port, token, "hash", prm);
+            if (!J.Bool(r, "ok")) { PrintErr(r); return 1; }
+            var d = J.Obj(r["result"]);
+            Console.WriteLine(J.Str(d, "algo").ToUpperInvariant() + "  " + J.Str(d, "hash"));
+            Console.WriteLine("大小  " + J.Str(d, "size"));
+            return 0;
+        }
+
+        static int CmdNet(string host, int port, string token)
+        {
+            var r = GetEnv(host, port, token, "net", null);
+            if (!J.Bool(r, "ok")) { PrintErr(r); return 1; }
+            var d = J.Obj(r["result"]);
+
+            Console.WriteLine("推荐 IP: " + J.Str(d, "best_ip"));
+            Console.WriteLine(SEP);
+            object arr;
+            if (d.TryGetValue("interfaces", out arr) && arr is List<object>)
+            {
+                foreach (var o in (List<object>)arr)
+                {
+                    var n = J.Obj(o);
+                    Console.WriteLine(J.Str(n, "ip").PadRight(16)
+                        + J.Str(n, "type", "").PadRight(10)
+                        + (J.Bool(n, "virtual") ? "[虚拟]" : "      ")
+                        + "  " + J.Str(n, "name", ""));
+                }
+            }
             return 0;
         }
     }

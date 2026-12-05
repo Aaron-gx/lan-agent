@@ -556,17 +556,47 @@ namespace LanAgent
         public int Status;
         public byte[] Body;
         public string ContentType;
+        public Dictionary<string, string> Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
         public bool IsImage { get { return ContentType != null && ContentType.StartsWith("image/"); } }
         public string Text { get { return Encoding.UTF8.GetString(Body ?? new byte[0]); } }
+
+        public string Header(string name)
+        {
+            string v;
+            return Headers.TryGetValue(name, out v) ? v : null;
+        }
+
+        public long HeaderLong(string name, long def)
+        {
+            string v = Header(name);
+            long r;
+            if (v != null && long.TryParse(v, out r)) return r;
+            return def;
+        }
     }
 
     public static class HttpUtil
     {
+        /// <summary>
+        /// URL 前缀。局域网模式为空；公网（relay）模式设为 "/a/&lt;注册名&gt;"，
+        /// 这样所有子命令无需改动就能走中转。Agent.exe 永远不会改它。
+        /// </summary>
+        public static string Prefix = "";
+
         public static HttpResult Get(string host, int port, string op,
                                      Dictionary<string, string> args, string token, int timeoutMs = 120000)
         {
+            return Send(BuildUrl(host, port, op, args, token), "GET", null, token, timeoutMs);
+        }
+
+        /// <summary>拼 URL（token 统一放 query，兼容老中转；同时也发 header）</summary>
+        public static string BuildUrl(string host, int port, string op,
+                                      Dictionary<string, string> args, string token)
+        {
             var sb = new StringBuilder();
-            sb.Append("http://").Append(host).Append(':').Append(port).Append('/').Append(op);
+            sb.Append("http://").Append(host).Append(':').Append(port)
+              .Append(Prefix ?? "").Append('/').Append(op);
             sb.Append('?');
             bool first = true;
             if (args != null)
@@ -582,8 +612,7 @@ namespace LanAgent
             }
             if (!first) sb.Append('&');
             sb.Append("token=").Append(Uri.EscapeDataString(token ?? ""));
-
-            return Send(sb.ToString(), "GET", null, token, timeoutMs);
+            return sb.ToString();
         }
 
         public static HttpResult Post(string host, int port, string op,
@@ -591,6 +620,15 @@ namespace LanAgent
         {
             string url = "http://" + host + ":" + port + "/" + op;
             return Send(url, "POST", jsonBody, token, timeoutMs);
+        }
+
+        /// <summary>POST 原始字节（/upload 用），参数走 query</summary>
+        public static HttpResult PostRaw(string host, int port, string op,
+                                         Dictionary<string, string> args, byte[] body,
+                                         string token, int timeoutMs = 600000)
+        {
+            string url = BuildUrl(host, port, op, args, token);
+            return SendBytes(url, body, token, timeoutMs);
         }
 
         private static HttpResult Send(string url, string method, string body, string token, int timeoutMs)
@@ -614,18 +652,46 @@ namespace LanAgent
                 using (var s = req.GetRequestStream()) s.Write(data, 0, data.Length);
             }
 
+            return Receive(req);
+        }
+
+        /// <summary>POST 原始字节体（上传分块）</summary>
+        private static HttpResult SendBytes(string url, byte[] body, string token, int timeoutMs)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "POST";
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.KeepAlive = false;
+            req.AllowAutoRedirect = false;
+            req.Proxy = null;
+            req.ContentType = "application/octet-stream";
+            if (!string.IsNullOrEmpty(token))
+                req.Headers["X-Auth-Token"] = token;
+
+            req.ContentLength = body.Length;
+            using (var s = req.GetRequestStream())
+            {
+                const int CHUNK = 1 << 20;
+                int off = 0;
+                while (off < body.Length)
+                {
+                    int n = Math.Min(CHUNK, body.Length - off);
+                    s.Write(body, off, n);
+                    off += n;
+                }
+            }
+            return Receive(req);
+        }
+
+        private static HttpResult Receive(HttpWebRequest req)
+        {
             var res = new HttpResult();
             try
             {
                 using (var r = (HttpWebResponse)req.GetResponse())
                 {
-                    res.Status = (int)r.StatusCode;
-                    res.ContentType = r.ContentType;
-                    using (var ms = new MemoryStream())
-                    {
-                        using (var s = r.GetResponseStream()) CopyTo(s, ms);
-                        res.Body = ms.ToArray();
-                    }
+                    Fill(res, r);
                 }
             }
             catch (WebException ex)
@@ -634,16 +700,26 @@ namespace LanAgent
                 if (hr == null) throw new Exception("连接失败: " + ex.Message);
                 using (hr)
                 {
-                    res.Status = (int)hr.StatusCode;
-                    res.ContentType = hr.ContentType;
-                    using (var ms = new MemoryStream())
-                    {
-                        using (var s = hr.GetResponseStream()) CopyTo(s, ms);
-                        res.Body = ms.ToArray();
-                    }
+                    Fill(res, hr);
                 }
             }
             return res;
+        }
+
+        private static void Fill(HttpResult res, HttpWebResponse r)
+        {
+            res.Status = (int)r.StatusCode;
+            res.ContentType = r.ContentType;
+            foreach (string k in r.Headers.AllKeys)
+            {
+                if (k == null) continue;
+                res.Headers[k] = r.Headers[k];
+            }
+            using (var ms = new MemoryStream())
+            {
+                using (var s = r.GetResponseStream()) CopyTo(s, ms);
+                res.Body = ms.ToArray();
+            }
         }
 
         private static void CopyTo(Stream src, Stream dst)

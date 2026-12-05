@@ -31,19 +31,40 @@ namespace LanAgent
     public class Agent
     {
         // ---------------------------------------------------------------- 常量
-        const string VERSION = "2.0";           // C# 版版本号
-        const int MAX_READ_BYTES = 2 * 1024 * 1024;   // 2 MiB
+        const string VERSION = "2.1";           // C# 版版本号
+        const string PROTO = "2";               // 协议代次
+        const int MAX_READ_BYTES = 2 * 1024 * 1024;   // /read 上限 2 MiB（文本接口）
         const int MAX_OUTPUT_BYTES = 256 * 1024;      // 256 KiB
         const int MAX_LIST_ENTRIES = 2000;
         const int MAX_PROC_ROWS = 500;
         const int DEFAULT_PORT = 8765;
+        const int MAX_CHUNK = 16 * 1024 * 1024;       // 单次分块上限 16 MiB
+        const int DEFAULT_CHUNK = 8 * 1024 * 1024;    // 默认分块 8 MiB
+        const int MAX_BODY = 64 * 1024 * 1024;        // 请求体上限 64 MiB（/upload）
+        const int MAX_EXEC_SYNC = 120;                // /exec 同步执行上限（秒）
+
+        static readonly string[] CAPS = {
+            "info", "ls", "read", "grep", "head_tail", "screenshot", "processes",
+            "exec", "write", "download", "upload", "job", "jobs", "job_kill",
+            "clipboard", "windows", "focus", "input", "paste", "hash", "mkdir", "net",
+            "ping"
+        };
 
         static string BASE_DIR;
         static string TOKEN_FILE;
         static string AUDIT_FILE;
+        static string JOBS_DIR;
         static string TOKEN = "";
         static bool ALLOW_EXEC = false;
         static bool ALLOW_WRITE = false;
+        static bool ALLOW_CONTROL = false;      // 剪贴板 / 窗口 / 鼠标键盘
+
+        // ---- 安全事件统计（供 /info 暴露）----
+        static readonly object _secLock = new object();
+        static readonly Dictionary<string, int> _badTokens = new Dictionary<string, int>(StringComparer.Ordinal);
+        static int _badTotal = 0;
+        static string _lastBadIp = "";
+        static string _lastBadTime = "";
 
         // 命令白名单（与 Python 版一致）
         static readonly HashSet<string> WHITELIST = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -66,6 +87,10 @@ namespace LanAgent
             BASE_DIR = AppDomain.CurrentDomain.BaseDirectory;
             TOKEN_FILE = Path.Combine(BASE_DIR, "agent_token.txt");
             AUDIT_FILE = Path.Combine(BASE_DIR, "agent_audit.log");
+            JOBS_DIR = Path.Combine(BASE_DIR, "jobs");
+            JobManager.JobsDir = JOBS_DIR;
+            try { Console.Title = "LAN Agent " + VERSION + " - " + Environment.MachineName; }
+            catch { }
 
             int port = DEFAULT_PORT;
             string host = "0.0.0.0";
@@ -73,6 +98,7 @@ namespace LanAgent
             bool openFw = false, delFw = false;
             string mode = "lan";
             string relayAddr = "", relayKey = "", agentName = "";
+            string forcedToken = null;
             var extraWhitelist = new List<string>();
 
             for (int i = 0; i < args.Length; i++)
@@ -83,7 +109,11 @@ namespace LanAgent
                     case "--host": if (i + 1 < args.Length) host = args[++i]; break;
                     case "--allow-exec": ALLOW_EXEC = true; break;
                     case "--allow-write": ALLOW_WRITE = true; break;
-                    case "--allow-all": ALLOW_EXEC = true; ALLOW_WRITE = true; break;
+                    case "--allow-control": ALLOW_CONTROL = true; break;
+                    case "--allow-all": ALLOW_EXEC = true; ALLOW_WRITE = true; ALLOW_CONTROL = true; break;
+                    case "--token":
+                        if (i + 1 < args.Length) forcedToken = args[++i];
+                        break;
                     case "--exec-whitelist":
                         if (i + 1 < args.Length)
                             foreach (var x in args[++i].Split(','))
@@ -110,7 +140,7 @@ namespace LanAgent
             if (delFw) { DoFirewall(false, port); return; }
 
             // ---- 令牌（两种模式都要）----
-            LoadOrCreateToken(newToken);
+            LoadOrCreateToken(newToken, forcedToken);
 
             // ---- 公网反向模式 ----
             if (mode == "tunnel")
@@ -118,7 +148,7 @@ namespace LanAgent
                 if (string.IsNullOrEmpty(relayAddr))
                 {
                     Console.WriteLine("[错误] --mode tunnel 需要 --relay <中转服务器IP>");
-                    Console.WriteLine("       例: LANAgent.exe --mode tunnel --relay <YOUR_SERVER_IP> --relay-key 密钥");
+                    Console.WriteLine("       例: LANAgent.exe --mode tunnel --relay relay.example.com --relay-key 密钥");
                     Console.Write("按回车退出..."); Console.ReadLine();
                     return;
                 }
@@ -133,11 +163,13 @@ namespace LanAgent
                 Console.WriteLine("  LAN Agent " + VERSION + "  —— 公网反向模式");
                 Console.WriteLine("==============================================================");
                 Console.WriteLine("  主机名   : " + Environment.MachineName);
-                Console.WriteLine("  内网 IP  : " + GetLanIp());
+                PrintNics("  ");
                 Console.WriteLine("  中转服务器: " + relayAddr);
                 Console.WriteLine("  令牌     : " + TOKEN);
                 Console.WriteLine("  命令执行 : " + (ALLOW_EXEC ? "已开启（白名单）" : "关闭（只读模式）"));
                 Console.WriteLine("  文件写入 : " + (ALLOW_WRITE ? "已开启" : "关闭"));
+                Console.WriteLine("  鼠标键盘 : " + (ALLOW_CONTROL ? "已开启" : "关闭"));
+                Console.WriteLine("  分块传输 : 已开启（单块 " + HumanSize.Format(DEFAULT_CHUNK) + "）");
                 Console.WriteLine("==============================================================");
 
                 int rport = 8800;
@@ -202,17 +234,19 @@ namespace LanAgent
 
         static void ShowHelp()
         {
-            Console.WriteLine("LAN Agent " + VERSION + " —— 局域网远程查看/调试代理");
+            Console.WriteLine("LAN Agent " + VERSION + " —— 局域网/公网远程查看与控制代理");
             Console.WriteLine();
             Console.WriteLine("用法: LANAgent.exe [选项]");
             Console.WriteLine();
             Console.WriteLine("  --port <n>            监听端口（默认 8765）");
             Console.WriteLine("  --host <addr>         监听地址（默认 0.0.0.0）");
             Console.WriteLine("  --allow-exec          允许执行命令（白名单内）");
-            Console.WriteLine("  --allow-write         允许写文件");
-            Console.WriteLine("  --allow-all           同时开启执行+写入");
+            Console.WriteLine("  --allow-write         允许写文件 / 上传");
+            Console.WriteLine("  --allow-control       允许剪贴板、窗口、鼠标键盘");
+            Console.WriteLine("  --allow-all           三者全开（= exec + write + control）");
             Console.WriteLine("  --exec-whitelist a,b  追加允许的程序名");
             Console.WriteLine("  --new-token           重新生成访问令牌");
+            Console.WriteLine("  --token <str>         指定令牌（写回 agent_token.txt）");
             Console.WriteLine("  --open-firewall       添加防火墙规则后退出（需管理员）");
             Console.WriteLine("  --delete-firewall     删除防火墙规则后退出（需管理员）");
             Console.WriteLine("  --mode lan|tunnel     运行模式（lan=局域网监听，tunnel=公网反向）");
@@ -221,32 +255,47 @@ namespace LanAgent
             Console.WriteLine("  --name <name>         tunnel 模式的注册名（默认机器名）");
             Console.WriteLine("  --help                显示本帮助");
             Console.WriteLine();
+            Console.WriteLine("接口一览（v2.1）:");
+            Console.WriteLine("  查询   info / ls / read / grep / head_tail / processes / hash / net");
+            Console.WriteLine("  传输   download（分块下载） / upload（分块续传） / write（小文件）");
+            Console.WriteLine("  执行   exec（同步≤" + MAX_EXEC_SYNC + "s） / job（异步） / jobs / job_kill");
+            Console.WriteLine("  控制   screenshot / windows / focus / input / paste / clipboard");
+            Console.WriteLine();
             Console.WriteLine("退出即停止服务；删除本 exe 所在文件夹即彻底清除所有痕迹。");
         }
 
         // ---------------------------------------------------------------- 令牌
-        static void LoadOrCreateToken(bool forceNew)
+        static void LoadOrCreateToken(bool forceNew, string forced)
         {
-            if (!forceNew && File.Exists(TOKEN_FILE))
+            string how = null;
+
+            if (!string.IsNullOrEmpty(forced))
             {
-                TOKEN = File.ReadAllText(TOKEN_FILE, Encoding.UTF8).Trim();
+                TOKEN = forced.Trim();
+                Sec.Save(TOKEN_FILE, TOKEN, out how);
+                return;
             }
+
+            if (!forceNew)
+            {
+                string loaded = Sec.Load(TOKEN_FILE);
+                if (!string.IsNullOrEmpty(loaded)) TOKEN = loaded;
+                else if (File.Exists(TOKEN_FILE))
+                {
+                    // 常见原因：令牌文件从别的机器/别的 Windows 用户拷过来，DPAPI 解不开
+                    Console.WriteLine("[提示] 令牌文件无法解密（可能来自另一台机器/另一个用户），将重新生成。");
+                }
+            }
+
             if (forceNew || string.IsNullOrEmpty(TOKEN))
             {
-                TOKEN = GenToken();
-                try { File.WriteAllText(TOKEN_FILE, TOKEN, new UTF8Encoding(false)); }
-                catch (Exception ex) { Console.WriteLine("[警告] 令牌写入失败: " + ex.Message); }
+                TOKEN = Sec.GenerateToken();
+                if (!Sec.Save(TOKEN_FILE, TOKEN, out how))
+                    Console.WriteLine("[警告] 令牌写入失败，本次仅内存有效。");
             }
         }
 
-        static string GenToken()
-        {
-            // 24 字节 -> 32 字符 URL-safe base64（与 Python secrets.token_urlsafe(24) 等长）
-            byte[] b = new byte[24];
-            using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(b);
-            return Convert.ToBase64String(b)
-                          .Replace('+', '-').Replace('/', '_').TrimEnd('=');
-        }
+        static string GenToken() { return Sec.GenerateToken(); }
 
         // ---------------------------------------------------------------- 横幅
         static void PrintBanner(string host, int port)
@@ -257,21 +306,41 @@ namespace LanAgent
             Console.WriteLine("  LAN Agent " + VERSION + "  —— 局域网调试代理 (C#)");
             Console.WriteLine(line);
             Console.WriteLine("  主机名   : " + Environment.MachineName);
-            Console.WriteLine("  内网 IP  : " + GetLanIp());
+            PrintNics("  ");
             Console.WriteLine("  监听     : " + host + ":" + port);
             Console.WriteLine("  令牌     : " + TOKEN);
             Console.WriteLine("  命令执行 : " + (ALLOW_EXEC ? "已开启（白名单）" : "关闭（只读模式）"));
             Console.WriteLine("  文件写入 : " + (ALLOW_WRITE ? "已开启" : "关闭"));
+            Console.WriteLine("  鼠标键盘 : " + (ALLOW_CONTROL ? "已开启" : "关闭"));
             Console.WriteLine("  审计日志 : " + AUDIT_FILE);
             Console.WriteLine(dash);
             Console.WriteLine("  客户端用法:");
             Console.WriteLine("    LANClient.exe --host " + GetLanIp() + " --token " + TOKEN + " info");
             Console.WriteLine("    LANClient.exe --host " + GetLanIp() + " --token " + TOKEN + " ls D:\\");
-            Console.WriteLine("    LANClient.exe --host " + GetLanIp() + " --token " + TOKEN + " read D:\\a.c");
+            Console.WriteLine("    LANClient.exe --host " + GetLanIp() + " --token " + TOKEN + " get D:\\a.zip");
+            Console.WriteLine("    LANClient.exe --host " + GetLanIp() + " --token " + TOKEN + " put a.zip D:\\a.zip");
             Console.WriteLine("    LANClient.exe --host " + GetLanIp() + " --token " + TOKEN + " shot out.png");
             Console.WriteLine(dash);
             Console.WriteLine("  [!] 仅限自有/获授权机器、可信网络使用。Ctrl+C 退出。");
             Console.WriteLine(line);
+        }
+
+        /// <summary>打印所有网卡，虚拟网卡（TUN/VMware/Clash）标注出来</summary>
+        static void PrintNics(string indent)
+        {
+            List<NicInfo> nics = Net.List();
+            if (nics.Count == 0)
+            {
+                Console.WriteLine(indent + "内网 IP  : " + GetLanIp() + "（未枚举到网卡）");
+                return;
+            }
+            for (int i = 0; i < nics.Count; i++)
+            {
+                NicInfo n = nics[i];
+                string label = i == 0 ? "内网 IP  : " : "           ";
+                string tag = n.Virtual ? "  [虚拟网卡，勿用于直连]" : "";
+                Console.WriteLine(indent + label + n.Ip + "  (" + n.Name + ", " + n.Type + ")" + tag);
+            }
         }
 
         // ---------------------------------------------------------------- 防火墙
@@ -325,6 +394,14 @@ namespace LanAgent
         // ---------------------------------------------------------------- 网络工具
         static string GetLanIp()
         {
+            // 优先用网卡枚举（能跳过 Clash/TUN 的 198.18.x 虚拟地址）
+            try
+            {
+                string ip = Net.BestLanIp();
+                if (!string.IsNullOrEmpty(ip) && ip != "127.0.0.1") return ip;
+            }
+            catch { }
+
             try
             {
                 using (var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, 0))
@@ -540,7 +617,7 @@ namespace LanAgent
                 int.TryParse(cl, out clen);
             if (clen > 0)
             {
-                if (clen > 32 * 1024 * 1024) throw new Exception("请求体过大");
+                if (clen > MAX_BODY) throw new Exception("请求体过大（上限 " + HumanSize.Format(MAX_BODY) + "）");
                 byte[] buf = new byte[clen];
                 int got = 0;
                 while (got < clen)
@@ -614,12 +691,12 @@ namespace LanAgent
         }
 
         // ---------------------------------------------------------------- 路由
-        static readonly string[] VALID_OPS = {
-            "info", "ls", "read", "grep", "head_tail",
-            "screenshot", "processes", "exec", "write"
-        };
+        static readonly string[] VALID_OPS = CAPS;
 
         public static Response RoutePublic(Request req, string ip) { return Route(req, ip); }
+
+        /// <summary>供 tunnel 注册帧上报能力列表</summary>
+        public static string[] CapsPublic { get { return CAPS; } }
 
         static Response Route(Request req, string ip)
         {
@@ -634,15 +711,30 @@ namespace LanAgent
                 return Response.Text(200, HelpText());
             }
 
-            // ---- 令牌校验 ----
-            string tok;
-            if (!req.Headers.TryGetValue("X-Auth-Token", out tok) || string.IsNullOrEmpty(tok))
+            // ---- /ping 免令牌：中转用它判断 Agent 是否还活着，只回最小信息 ----
+            if (path == "ping")
+            {
+                return Response.Json(200, "{\n  \"ok\": true,\n  \"pong\": " + NowMs() + "\n}");
+            }
+
+            // ---- 令牌校验：优先 Authorization: Bearer，其次 X-Auth-Token，最后 ?token= ----
+            string tok = null;
+            string authHeader;
+            if (req.Headers.TryGetValue("Authorization", out authHeader) && !string.IsNullOrEmpty(authHeader))
+            {
+                if (authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                    tok = authHeader.Substring(7).Trim();
+                else tok = authHeader.Trim();
+            }
+            if (string.IsNullOrEmpty(tok) && !req.Headers.TryGetValue("X-Auth-Token", out tok))
+                tok = null;
+            if (string.IsNullOrEmpty(tok))
                 req.Query.TryGetValue("token", out tok);
 
             if (!ConstTimeEquals(tok ?? "", TOKEN))
             {
-                Audit(ip, req.Path, "令牌错误", false);
-                return Response.Json(401, "{\n  \"error\": \"unauthorized\"\n}");
+                OnBadToken(ip, req.Path);
+                return Response.Json(401, "{\n  \"error\": \"unauthorized\",\n  \"hint\": \"令牌错误；用 --new-token 重新生成后可重置\"\n}");
             }
 
             // ---- 未知接口 ----
@@ -665,7 +757,14 @@ namespace LanAgent
 
             // ---- 参数：GET 来自 query，POST 来自 JSON body ----
             Dictionary<string, object> p = new Dictionary<string, object>(StringComparer.Ordinal);
-            if (req.Method == "POST")
+            if (path == "upload")
+            {
+                // 二进制直传：请求体就是文件块，参数全部走 query
+                foreach (var kv in req.Query)
+                    if (kv.Key != "token") p[kv.Key] = kv.Value;
+                p["__body"] = req.Body;
+            }
+            else if (req.Method == "POST")
             {
                 try
                 {
@@ -677,16 +776,23 @@ namespace LanAgent
                     }
                 }
                 catch { /* 解析失败 -> 空参数（对齐 Python） */ }
+                // POST 也可以把参数放在 query 上（便于 curl 少写 JSON）
+                foreach (var kv in req.Query)
+                    if (kv.Key != "token" && !p.ContainsKey(kv.Key)) p[kv.Key] = kv.Value;
             }
             else
             {
                 foreach (var kv in req.Query)
                     if (kv.Key != "token") p[kv.Key] = kv.Value;
             }
+            p["__method"] = req.Method;
 
             // ---- 执行 ----
             try
             {
+                if (path == "download")
+                    return DoDownload(p, ip);
+
                 if (path == "screenshot")
                 {
                     byte[] png;
@@ -732,19 +838,71 @@ namespace LanAgent
             return diff == 0;
         }
 
+        /// <summary>令牌错误：计数、告警、限速（防暴力猜解，也方便排障）</summary>
+        static void OnBadToken(string ip, string path)
+        {
+            int n;
+            lock (_secLock)
+            {
+                _badTotal++;
+                if (!_badTokens.TryGetValue(ip, out n)) n = 0;
+                n++;
+                _badTokens[ip] = n;
+                _lastBadIp = ip;
+                _lastBadTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            }
+
+            Audit(ip, path, "令牌错误（该 IP 第 " + n + " 次）", false);
+
+            if (n == 3)
+            {
+                try
+                {
+                    Console.ForegroundColor = ConsoleColor.Yellow;
+                    Console.WriteLine("  [!] 同一来源连续 " + n + " 次令牌错误：" + ip
+                        + " —— 若非你本人在调试，说明有人在猜令牌，建议 --new-token");
+                    Console.ResetColor();
+                }
+                catch { }
+            }
+
+            // 递增延迟：1 次 200ms，最多 2s，显著降低爆破速率
+            int delay = Math.Min(n * 200, 2000);
+            Thread.Sleep(delay);
+        }
+
         static string HelpText()
         {
-            return "LAN Agent " + VERSION + "\n"
-                 + "主机: " + Environment.MachineName + "  内网IP: " + GetLanIp() + "\n\n"
-                 + "接口（均需 X-Auth-Token 头或 ?token=）：\n"
-                 + "  GET /info\n"
-                 + "  GET /ls?path=D:\\\n"
-                 + "  GET /read?path=...&offset=0&limit=200\n"
-                 + "  GET /grep?path=...&pattern=xxx&ext=c,h\n"
-                 + "  GET /head_tail?path=...&n=50&which=head|tail\n"
-                 + "  GET /processes?filter=iar\n"
-                 + "  GET /screenshot?max_width=1600\n"
-                 + "  POST /exec  {\"argv\":[\"python\",\"--version\"]}\n";
+            return "LAN Agent " + VERSION + "  (proto " + PROTO + ")\n"
+                 + "主机: " + Environment.MachineName + "  内网IP: " + GetLanIp() + "\n"
+                 + "权限: exec=" + (ALLOW_EXEC ? "on" : "off")
+                 + " write=" + (ALLOW_WRITE ? "on" : "off")
+                 + " control=" + (ALLOW_CONTROL ? "on" : "off") + "\n\n"
+                 + "认证: Authorization: Bearer <token>  /  X-Auth-Token: <token>  /  ?token=<token>\n\n"
+                 + "查看   GET  /info\n"
+                 + "       GET  /ls?path=D:\\&filter=*.cs&depth=2&du=1\n"
+                 + "       GET  /read?path=...&offset=0&limit=200\n"
+                 + "       GET  /grep?path=...&pattern=xxx&ext=c,h&max=200\n"
+                 + "       GET  /head_tail?path=...&n=50&which=head|tail\n"
+                 + "       GET  /processes?filter=iar\n"
+                 + "       GET  /hash?path=...&algo=sha1|md5|sha256\n"
+                 + "       GET  /net\n"
+                 + "传输   GET  /download?path=...&offset=0&len=8388608        （原始字节，断点续传）\n"
+                 + "       POST /upload?path=...&offset=0&final=1               （body 为原始字节）\n"
+                 + "       POST /write  {\"path\":\"...\",\"content_b64\":\"...\"}     （小文件）\n"
+                 + "       POST /mkdir?path=...\n"
+                 + "执行   POST /exec   {\"argv\":[...],\"timeout\":60}            （同步，≤" + MAX_EXEC_SYNC + "s）\n"
+                 + "       POST /job    {\"cmd\":\"...\"} 或 {\"ps\":\"...\"} 或 {\"argv\":[...]}\n"
+                 + "       GET  /job?id=<id>&offset=0&stderr=0                    （增量取输出）\n"
+                 + "       GET  /jobs\n"
+                 + "       POST /job_kill?id=<id>\n"
+                 + "控制   GET  /screenshot?max_width=1600&hwnd=<可选>\n"
+                 + "       GET  /windows?filter=记事本\n"
+                 + "       POST /focus   {\"hwnd\":123} 或 {\"title\":\"记事本\"}\n"
+                 + "       POST /input   {\"action\":\"click\",\"x\":100,\"y\":200}\n"
+                 + "                     action: move|click|double|right|middle|wheel|key|type\n"
+                 + "       GET  /clipboard     POST /clipboard {\"text\":\"...\"}\n"
+                 + "       POST /paste   {\"text\":\"含中文也行\",\"restore\":true}\n";
         }
 
         // ================================================================
@@ -763,6 +921,21 @@ namespace LanAgent
                 case "processes": OpProcesses(p, jw); return;
                 case "exec": OpExec(p, jw); return;
                 case "write": OpWrite(p, jw); return;
+
+                // ---- v2.1 ----
+                case "download": throw new Exception("download 只支持 GET，由 Route 直接返回二进制流");
+                case "upload": OpUpload(p, jw); return;
+                case "hash": OpHash(p, jw); return;
+                case "mkdir": OpMkdir(p, jw); return;
+                case "net": OpNet(p, jw); return;
+                case "job": OpJobStart(p, jw); return;
+                case "jobs": OpJobs(p, jw); return;
+                case "job_kill": OpJobKill(p, jw); return;
+                case "clipboard": OpClipboard(p, jw); return;
+                case "windows": OpWindows(p, jw); return;
+                case "focus": OpFocus(p, jw); return;
+                case "input": OpInput(p, jw); return;
+                case "paste": OpPaste(p, jw); return;
                 default: throw new Exception("未知接口: " + op);
             }
         }
@@ -771,15 +944,43 @@ namespace LanAgent
         static void OpInfo(Dictionary<string, object> p, JsonWriter jw)
         {
             jw.Val("hostname", Environment.MachineName);
+            jw.Val("version", VERSION);
+            jw.Val("proto", PROTO);
             jw.Val("os", GetOsString());
             jw.Val("machine", Environment.Is64BitOperatingSystem ? "AMD64" : "x86");
             jw.Val("processor", GetCpuName());
-            jw.Val("python", "N/A (C#)");          // C# 版无 Python
+            jw.Val("python", "N/A (C#)");
+            jw.Val("user", Environment.UserName);
+            jw.Val("admin", IsAdmin());
             jw.Val("cwd", Environment.CurrentDirectory);
             jw.Val("agent_dir", BASE_DIR);
+            jw.Val("jobs_dir", JOBS_DIR);
             jw.Val("lan_ip", GetLanIp());
             jw.Val("time", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            jw.Val("tz", TimeZoneInfo.Local.StandardName);
+
             jw.Val("allow_exec", ALLOW_EXEC);
+            jw.Val("allow_write", ALLOW_WRITE);
+            jw.Val("allow_control", ALLOW_CONTROL);
+
+            jw.Val("max_chunk", MAX_CHUNK);
+            jw.Val("max_body", MAX_BODY);
+            jw.Val("max_exec_sync", MAX_EXEC_SYNC);
+
+            jw.Arr("ops");
+            foreach (var op in CAPS) jw.Item(op);
+            jw.EndArr();
+
+            jw.Obj("security");
+            lock (_secLock)
+            {
+                jw.Val("bad_token_total", _badTotal);
+                jw.Val("last_bad_ip", _lastBadIp);
+                jw.Val("last_bad_time", _lastBadTime);
+            }
+            jw.EndObj();
+
+            jw.Val("jobs_running", CountRunningJobs());
 
             jw.Arr("exec_whitelist");
             if (ALLOW_EXEC)
@@ -787,6 +988,18 @@ namespace LanAgent
                 var list = new List<string>(WHITELIST);
                 list.Sort(StringComparer.Ordinal);
                 foreach (var w in list) jw.Item(w);
+            }
+            jw.EndArr();
+
+            jw.Arr("network");
+            foreach (var n in Net.List())
+            {
+                jw.ItemObj();
+                jw.Val("name", n.Name);
+                jw.Val("ip", n.Ip);
+                jw.Val("type", n.Type);
+                jw.Val("virtual", n.Virtual);
+                jw.EndObj();
             }
             jw.EndArr();
 
@@ -801,12 +1014,33 @@ namespace LanAgent
                 jw.EndObj();
             }
             jw.EndArr();
+        }
 
+        static int CountRunningJobs()
+        {
+            int n = 0;
+            foreach (var j in JobManager.All()) if (!j.Finished) n++;
+            return n;
+        }
+
+        static bool IsAdmin()
+        {
+            try
+            {
+                var id = System.Security.Principal.WindowsIdentity.GetCurrent();
+                var pr = new System.Security.Principal.WindowsPrincipal(id);
+                return pr.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        static long NowMs()
+        {
+            return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
         }
 
         static string GetOsString()
-        {
-            var os = Environment.OSVersion;
+        {            var os = Environment.OSVersion;
             // 对齐 Python platform.uname().system/release/version 的粗略形式
             return os.Platform + " " + os.Version.ToString();
         }
@@ -858,30 +1092,20 @@ namespace LanAgent
             string path = Text.SafePath(GetStr(p, "path", "."));
             if (!Directory.Exists(path)) throw new DirectoryNotFoundException("不是目录: " + path);
 
+            int depth = GetInt(p, "depth", 0);
+            if (depth < 0) depth = 0;
+            if (depth > 6) depth = 6;
+            bool du = GetBool(p, "du", false);
+            string filter = GetStr(p, "filter", null);
+            Regex rx = string.IsNullOrEmpty(filter) ? null : GlobToRegex(filter);
+
+            int limit = GetInt(p, "limit", MAX_LIST_ENTRIES);
+            if (limit <= 0 || limit > 50000) limit = MAX_LIST_ENTRIES;
+
             var entries = new List<EntryInfo>();
             bool truncated = false;
-            foreach (var full in Directory.GetFileSystemEntries(path))
-            {
-                if (entries.Count >= MAX_LIST_ENTRIES) { truncated = true; break; }
-                try
-                {
-                    var fi = new FileInfo(full);
-                    bool isDir = Directory.Exists(full);
-                    entries.Add(new EntryInfo
-                    {
-                        Name = Path.GetFileName(full),
-                        IsDir = isDir,
-                        Size = isDir ? 0 : fi.Length,
-                        Mtime = fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm")
-                    });
-                }
-                catch (Exception ex)
-                {
-                    entries.Add(new EntryInfo { Name = Path.GetFileName(full), Type = "?", Error = ex.Message });
-                }
-            }
+            Collect(path, "", depth, rx, du, entries, limit, ref truncated);
 
-            // 排序：目录优先 + 名字小写升序
             entries.Sort((a, b) =>
             {
                 int t = (a.Type == "?" ? 1 : (a.IsDir ? 0 : 1))
@@ -891,6 +1115,8 @@ namespace LanAgent
             });
 
             jw.Val("path", path);
+            jw.Val("depth", depth);
+            jw.Val("filter", filter);
             jw.Val("count", entries.Count + (truncated ? 1 : 0));
             jw.Arr("entries");
             foreach (var e in entries)
@@ -914,11 +1140,118 @@ namespace LanAgent
             if (truncated)
             {
                 jw.ItemObj();
-                jw.Val("name", "...（已截断）");
+                jw.Val("name", "...（已截断，请加 filter 或调小 limit）");
                 jw.Val("truncated", true);
                 jw.EndObj();
             }
             jw.EndArr();
+        }
+
+        static void Collect(string dir, string prefix, int depth, Regex rx, bool du,
+                            List<EntryInfo> entries, int limit, ref bool truncated)
+        {
+            if (truncated) return;
+
+            string[] all;
+            try { all = Directory.GetFileSystemEntries(dir); }
+            catch { return; }
+
+            foreach (var full in all)
+            {
+                if (entries.Count >= limit) { truncated = true; return; }
+                try
+                {
+                    bool isDir = Directory.Exists(full);
+                    string name = Path.GetFileName(full);
+                    string rel = prefix.Length == 0 ? name : prefix + "\\" + name;
+
+                    if (isDir)
+                    {
+                        long size = du ? DirSize(full) : 0;
+                        if (rx == null || rx.IsMatch(name))
+                        {
+                            entries.Add(new EntryInfo
+                            {
+                                Name = rel,
+                                IsDir = true,
+                                Size = size,
+                                Mtime = LastWrite(full)
+                            });
+                        }
+                        if (depth > 0)
+                            Collect(full, rel, depth - 1, rx, du, entries, limit, ref truncated);
+                    }
+                    else
+                    {
+                        if (rx != null && !rx.IsMatch(name)) continue;
+                        entries.Add(new EntryInfo
+                        {
+                            Name = rel,
+                            IsDir = false,
+                            Size = new FileInfo(full).Length,
+                            Mtime = LastWrite(full)
+                        });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    entries.Add(new EntryInfo { Name = Path.GetFileName(full), Type = "?", Error = ex.Message });
+                }
+            }
+        }
+
+        static string LastWrite(string path)
+        {
+            try { return File.GetLastWriteTime(path).ToString("yyyy-MM-dd HH:mm"); }
+            catch { return ""; }
+        }
+
+        static long DirSize(string dir)
+        {
+            long total = 0;
+            try
+            {
+                foreach (var f in Directory.GetFiles(dir))
+                {
+                    try { total += new FileInfo(f).Length; } catch { }
+                }
+                foreach (var d in Directory.GetDirectories(dir))
+                {
+                    try { total += DirSize(d); } catch { }
+                }
+            }
+            catch { }
+            return total;
+        }
+
+        static Regex GlobToRegex(string glob)
+        {
+            var sb = new StringBuilder("^(");
+            string[] parts = glob.Split(';');
+            bool any = false;
+            foreach (string rawPart in parts)
+            {
+                string g = rawPart.Trim();
+                if (g.Length == 0) continue;
+                if (any) sb.Append('|');
+                any = true;
+                foreach (char c in g)
+                {
+                    switch (c)
+                    {
+                        case '*': sb.Append("[^\\\\/]*"); break;
+                        case '?': sb.Append('.'); break;
+                        case '.': sb.Append("\\."); break;
+                        default:
+                            if ("\\+$^()[]{}|".IndexOf(c) >= 0) sb.Append('\\');
+                            sb.Append(c);
+                            break;
+                    }
+                }
+            }
+            if (!any) sb.Append(".*");
+            sb.Append(")$");
+            return new Regex(sb.ToString(), RegexOptions.IgnoreCase);
         }
 
         class EntryInfo
@@ -1181,20 +1514,7 @@ namespace LanAgent
         {
             if (!ALLOW_EXEC) throw new UnauthorizedAccessException("命令执行未开启。启动 agent 时加 --allow-exec");
 
-            List<string> argv = new List<string>();
-            object rawArgv;
-            if (p.TryGetValue("argv", out rawArgv) && rawArgv != null)
-            {
-                var arr = rawArgv as List<object>;
-                if (arr != null)
-                    foreach (var o in arr) argv.Add(o == null ? "" : o.ToString());
-                else
-                {
-                    string s = rawArgv as string;
-                    if (s != null) argv.AddRange(s.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries));
-                }
-            }
-            if (argv.Count == 0) throw new ArgumentException("argv 不能为空");
+            List<string> argv = BuildArgv(p);
 
             string prog = argv[0].Trim().ToLowerInvariant();
             if (prog.EndsWith(".exe")) prog = prog.Substring(0, prog.Length - 4);
@@ -1212,7 +1532,9 @@ namespace LanAgent
             string cwd = GetStr(p, "cwd", null);
             if (string.IsNullOrEmpty(cwd)) cwd = BASE_DIR;
 
-            int timeout = Math.Min(GetInt(p, "timeout", 60), 300);
+            int timeout = GetInt(p, "timeout", 60);
+            if (timeout <= 0) timeout = 60;
+            if (timeout > MAX_EXEC_SYNC) timeout = MAX_EXEC_SYNC;
 
             var psi = new ProcessStartInfo();
             psi.FileName = exe;
@@ -1236,10 +1558,11 @@ namespace LanAgent
                     if (!proc.WaitForExit(timeout * 1000))
                     {
                         try { proc.Kill(); } catch { }
-                            jw.Arr("argv");
+                        jw.Arr("argv");
                         foreach (var a in argv) jw.Item(a);
                         jw.EndArr();
                         jw.Val("error", "超时 " + timeout + "s");
+                        jw.Val("hint", "长命令请用 /job（异步，不受超时限制）；同步 exec 上限 " + MAX_EXEC_SYNC + "s");
                         return;
                     }
 
@@ -1347,12 +1670,490 @@ namespace LanAgent
             jw.Val("backup", backup);
         }
 
+        // -------- /download（分块原始字节，支持断点续传） --------
+        static Response DoDownload(Dictionary<string, object> p, string ip)
+        {
+            string path = Text.SafePath(GetStr(p, "path", null));
+            if (!File.Exists(path)) throw new FileNotFoundException("不是文件: " + path);
+
+            long total = new FileInfo(path).Length;
+            long offset = GetLong(p, "offset", 0);
+            int len = GetInt(p, "len", DEFAULT_CHUNK);
+
+            if (len <= 0) len = DEFAULT_CHUNK;
+            if (len > MAX_CHUNK) len = MAX_CHUNK;
+            if (offset < 0) offset = 0;
+            if (offset > total) offset = total;
+
+            int n = (int)Math.Min((long)len, total - offset);
+            byte[] buf = new byte[n];
+            int got = 0;
+            if (n > 0)
+            {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    fs.Seek(offset, SeekOrigin.Begin);
+                    while (got < n)
+                    {
+                        int r = fs.Read(buf, got, n - got);
+                        if (r <= 0) break;
+                        got += r;
+                    }
+                }
+            }
+            if (got != n)
+            {
+                byte[] t = new byte[got];
+                Array.Copy(buf, t, got);
+                buf = t;
+            }
+
+            var res = new Response();
+            res.Status = 200;
+            res.ContentType = "application/octet-stream";
+            res.Body = buf;
+            res.ExtraHeaders["X-Total-Size"] = total.ToString(CultureInfo.InvariantCulture);
+            res.ExtraHeaders["X-Offset"] = offset.ToString(CultureInfo.InvariantCulture);
+            res.ExtraHeaders["X-Data-Len"] = buf.Length.ToString(CultureInfo.InvariantCulture);
+            res.ExtraHeaders["X-Eof"] = (offset + buf.Length >= total) ? "1" : "0";
+
+            Audit(ip, "download", path + " @" + offset + "+" + buf.Length + "/" + total);
+            return res;
+        }
+
+        // -------- /upload（分块续传，body 就是原始字节） --------
+        static void OpUpload(Dictionary<string, object> p, JsonWriter jw)
+        {
+            if (!ALLOW_WRITE) throw new UnauthorizedAccessException("上传未开启。启动 agent 时加 --allow-write");
+
+            string path = Text.SafePath(GetStr(p, "path", null));
+
+            byte[] data = null;
+            object raw;
+            if (p.TryGetValue("__body", out raw)) data = raw as byte[];
+            if (data == null) throw new ArgumentException("请求体为空：上传需把文件块作为二进制 body");
+
+            long offset = GetLong(p, "offset", 0);
+            bool final = GetBool(p, "final", false);
+
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+            // offset=0 视为新一轮上传，先备份旧文件
+            if (offset == 0 && File.Exists(path))
+            {
+                try { File.Copy(path, path + ".bak_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"), true); }
+                catch { }
+            }
+
+            using (var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read))
+            {
+                if (offset < 0) offset = 0;
+                fs.Seek(offset, SeekOrigin.Begin);
+                fs.Write(data, 0, data.Length);
+                fs.SetLength(offset + data.Length);
+                fs.Flush();
+            }
+
+            long size = new FileInfo(path).Length;
+            jw.Val("path", path);
+            jw.Val("offset", offset);
+            jw.Val("written", data.Length);
+            jw.Val("size", size);
+            jw.Val("final", final);
+            if (final) jw.Val("sha1", HashUtil.OfFile(path, "sha1"));
+        }
+
+        // -------- /hash --------
+        static void OpHash(Dictionary<string, object> p, JsonWriter jw)
+        {
+            string path = Text.SafePath(GetStr(p, "path", null));
+            if (!File.Exists(path)) throw new FileNotFoundException("不是文件: " + path);
+            string algo = GetStr(p, "algo", "sha1");
+            jw.Val("path", path);
+            jw.Val("algo", algo);
+            jw.Val("size", new FileInfo(path).Length);
+            jw.Val("hash", HashUtil.OfFile(path, algo));
+        }
+
+        // -------- /mkdir --------
+        static void OpMkdir(Dictionary<string, object> p, JsonWriter jw)
+        {
+            if (!ALLOW_WRITE) throw new UnauthorizedAccessException("写操作未开启。启动 agent 时加 --allow-write");
+            string path = Text.SafePath(GetStr(p, "path", null));
+            bool created = !Directory.Exists(path);
+            if (created) Directory.CreateDirectory(path);
+            jw.Val("path", path);
+            jw.Val("created", created);
+        }
+
+        // -------- /net --------
+        static void OpNet(Dictionary<string, object> p, JsonWriter jw)
+        {
+            jw.Val("best_ip", GetLanIp());
+            jw.Arr("interfaces");
+            foreach (var n in Net.List())
+            {
+                jw.ItemObj();
+                jw.Val("name", n.Name);
+                jw.Val("ip", n.Ip);
+                jw.Val("mac", n.Mac);
+                jw.Val("type", n.Type);
+                jw.Val("virtual", n.Virtual);
+                jw.Val("speed_mbps", n.SpeedMbps);
+                jw.EndObj();
+            }
+            jw.EndArr();
+        }
+
+        // ================================================================
+        //  后台作业（长命令不再被中转 120s 掐断）
+        // ================================================================
+        static List<string> BuildArgv(Dictionary<string, object> p)
+        {
+            var argv = new List<string>();
+
+            string ps = GetStr(p, "ps", null);
+            if (!string.IsNullOrEmpty(ps))
+            {
+                argv.Add("powershell");
+                argv.Add("-NoProfile");
+                argv.Add("-ExecutionPolicy");
+                argv.Add("Bypass");
+                argv.Add("-Command");
+                argv.Add(ps);
+                return argv;
+            }
+
+            string cmdS = GetStr(p, "cmd", null);
+            if (!string.IsNullOrEmpty(cmdS))
+            {
+                argv.Add("cmd");
+                argv.Add("/c");
+                argv.Add(cmdS);
+                return argv;
+            }
+
+            object rawArgv;
+            if (p.TryGetValue("argv", out rawArgv) && rawArgv != null)
+            {
+                var arr = rawArgv as List<object>;
+                if (arr != null)
+                {
+                    foreach (var o in arr) argv.Add(o == null ? "" : o.ToString());
+                }
+                else
+                {
+                    string s = rawArgv as string;
+                    if (s != null)
+                        argv.AddRange(s.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries));
+                }
+            }
+            if (argv.Count == 0) throw new ArgumentException("argv 不能为空");
+            return argv;
+        }
+
+        static void OpJobStart(Dictionary<string, object> p, JsonWriter jw)
+        {
+            // 带 id 的请求视为"取输出"
+            if (!string.IsNullOrEmpty(GetStr(p, "id", null)))
+            {
+                OpJobGet(p, jw);
+                return;
+            }
+
+            if (!ALLOW_EXEC) throw new UnauthorizedAccessException("命令执行未开启。启动 agent 时加 --allow-exec");
+
+            List<string> argv = BuildArgv(p);
+            string cwd = GetStr(p, "cwd", null);
+            if (string.IsNullOrEmpty(cwd)) cwd = BASE_DIR;
+
+            int timeout = GetInt(p, "timeout", 0);      // 0 = 不限时
+            if (timeout < 0) timeout = 0;
+
+            string prog = argv[0].Trim().ToLowerInvariant();
+            if (prog.EndsWith(".exe")) prog = prog.Substring(0, prog.Length - 4);
+            if (!WHITELIST.Contains(prog))
+            {
+                var sorted = new List<string>(WHITELIST);
+                sorted.Sort(StringComparer.Ordinal);
+                throw new UnauthorizedAccessException("程序 '" + prog + "' 不在白名单内。可用: " + string.Join(", ", sorted.ToArray()));
+            }
+
+            string exe = FindExecutable(argv[0]);
+            if (exe == null) throw new FileNotFoundException("找不到程序: " + argv[0]);
+
+            var sbArgs = new StringBuilder();
+            for (int i = 1; i < argv.Count; i++)
+            {
+                if (i > 1) sbArgs.Append(' ');
+                sbArgs.Append(QuoteArg(argv[i]));
+            }
+
+            JobInfo job = JobManager.Start(exe, sbArgs.ToString(), cwd, timeout,
+                                           string.Join(" ", argv.ToArray()));
+
+            jw.Val("id", job.Id);
+            jw.Val("pid", job.Pid);
+            jw.Val("cwd", cwd);
+            jw.Val("timeout", timeout);
+            jw.Val("out", job.OutPath);
+            jw.Val("err", job.ErrPath);
+            jw.Val("hint", "用 GET /job?id=" + job.Id + "&offset=0 增量取输出");
+        }
+
+        static void OpJobGet(Dictionary<string, object> p, JsonWriter jw)
+        {
+            string id = GetStr(p, "id", null);
+            JobInfo job = JobManager.Get(id);
+            if (job == null) throw new KeyNotFoundException("没有这个作业: " + id);
+
+            long off = GetLong(p, "offset", 0);
+            bool stderr = GetBool(p, "stderr", false);
+            int max = GetInt(p, "max", MAX_OUTPUT_BYTES);
+            if (max <= 0 || max > MAX_OUTPUT_BYTES) max = MAX_OUTPUT_BYTES;
+
+            long newOff;
+            bool eof;
+            string enc;
+            string text = JobManager.ReadOutput(job, stderr, off, max, out newOff, out eof, out enc);
+
+            jw.Val("id", job.Id);
+            jw.Val("argv", job.ArgvText);
+            jw.Val("running", !job.Finished);
+            jw.Val("killed", job.Killed);
+            jw.Val("timed_out", job.TimedOut);
+            if (job.Finished) jw.Val("returncode", job.ReturnCode);
+            jw.Val("elapsed_s", Math.Round((DateTime.Now - job.Start).TotalSeconds, 1));
+            jw.Val("stream", stderr ? "stderr" : "stdout");
+            jw.Val("offset", newOff);
+            jw.Val("eof", eof);
+            jw.Val("encoding", enc);
+            jw.Val("content", text);
+        }
+
+        static void OpJobs(Dictionary<string, object> p, JsonWriter jw)
+        {
+            List<JobInfo> all = JobManager.All();
+            jw.Val("count", all.Count);
+            jw.Val("dir", JOBS_DIR);
+            jw.Arr("jobs");
+            foreach (var j in all)
+            {
+                jw.ItemObj();
+                jw.Val("id", j.Id);
+                jw.Val("pid", j.Pid);
+                jw.Val("argv", j.ArgvText);
+                jw.Val("cwd", j.Cwd);
+                jw.Val("running", !j.Finished);
+                jw.Val("killed", j.Killed);
+                jw.Val("timed_out", j.TimedOut);
+                if (j.Finished) jw.Val("returncode", j.ReturnCode);
+                jw.Val("elapsed_s", Math.Round((DateTime.Now - j.Start).TotalSeconds, 1));
+                jw.Val("stdout_bytes", JobManager.SizeOf(j, false));
+                jw.Val("stderr_bytes", JobManager.SizeOf(j, true));
+                jw.EndObj();
+            }
+            jw.EndArr();
+        }
+
+        static void OpJobKill(Dictionary<string, object> p, JsonWriter jw)
+        {
+            if (!ALLOW_EXEC) throw new UnauthorizedAccessException("命令执行未开启。启动 agent 时加 --allow-exec");
+            JobInfo job = JobManager.Get(GetStr(p, "id", null));
+            if (job == null) throw new KeyNotFoundException("没有这个作业");
+            JobManager.KillTree(job);
+            jw.Val("id", job.Id);
+            jw.Val("killed", true);
+        }
+
+        // ================================================================
+        //  剪贴板 / 窗口 / 输入
+        // ================================================================
+        static void OpClipboard(Dictionary<string, object> p, JsonWriter jw)
+        {
+            if (!ALLOW_CONTROL) throw new UnauthorizedAccessException("剪贴板未开启。启动 agent 时加 --allow-control");
+
+            string method = GetStr(p, "__method", "GET");
+            string text = GetStr(p, "text", null);
+
+            if (method == "POST" || text != null)
+            {
+                bool ok = Clip.SetText(text ?? "");
+                jw.Val("written", ok);
+                jw.Val("length", (text ?? "").Length);
+                return;
+            }
+
+            string cur = Clip.GetText();
+            jw.Val("text", cur);
+            jw.Val("length", cur == null ? 0 : cur.Length);
+            jw.Val("empty", string.IsNullOrEmpty(cur));
+        }
+
+        static void OpWindows(Dictionary<string, object> p, JsonWriter jw)
+        {
+            if (!ALLOW_CONTROL) throw new UnauthorizedAccessException("窗口控制未开启。启动 agent 时加 --allow-control");
+
+            string filter = (GetStr(p, "filter", "") ?? "").ToLowerInvariant();
+            List<WinInfo> list = Win32.ListWindows();
+
+            int n = 0;
+            jw.Arr("windows");
+            foreach (var w in list)
+            {
+                if (filter.Length > 0 && w.Title.ToLowerInvariant().IndexOf(filter, StringComparison.Ordinal) < 0) continue;
+                jw.ItemObj();
+                jw.Val("hwnd", w.Hwnd.ToInt64());
+                jw.Val("title", w.Title);
+                jw.Val("class", w.Class);
+                jw.Val("process", w.Process);
+                jw.Val("pid", (int)w.Pid);
+                jw.Val("x", w.X);
+                jw.Val("y", w.Y);
+                jw.Val("w", w.W);
+                jw.Val("h", w.H);
+                jw.Val("minimized", w.Minimized);
+                jw.Val("foreground", w.Foreground);
+                jw.EndObj();
+                n++;
+            }
+            jw.EndArr();
+            jw.Val("count", n);
+        }
+
+        static void OpFocus(Dictionary<string, object> p, JsonWriter jw)
+        {
+            if (!ALLOW_CONTROL) throw new UnauthorizedAccessException("窗口控制未开启。启动 agent 时加 --allow-control");
+
+            long hwndVal = GetLong(p, "hwnd", 0);
+            string title = GetStr(p, "title", null);
+
+            WinInfo target = null;
+            if (hwndVal != 0)
+            {
+                target = new WinInfo();
+                target.Hwnd = new IntPtr(hwndVal);
+                target.Title = "";
+            }
+            else if (!string.IsNullOrEmpty(title)) target = Win32.FindByTitle(title);
+
+            if (target == null) throw new ArgumentException("没找到窗口：请给 hwnd 或 title");
+            bool ok = Win32.Focus(target.Hwnd);
+
+            jw.Val("hwnd", target.Hwnd.ToInt64());
+            jw.Val("title", target.Title);
+            jw.Val("ok", ok);
+        }
+
+        static void OpInput(Dictionary<string, object> p, JsonWriter jw)
+        {
+            if (!ALLOW_CONTROL) throw new UnauthorizedAccessException("鼠标键盘未开启。启动 agent 时加 --allow-control");
+
+            string action = (GetStr(p, "action", "") ?? "").ToLowerInvariant();
+            int x = GetInt(p, "x", 0);
+            int y = GetInt(p, "y", 0);
+
+            if (action == "move")
+            {
+                Win32.MoveMouse(x, y);
+                jw.Val("action", "move");
+                jw.Val("x", x);
+                jw.Val("y", y);
+                return;
+            }
+
+            if (action == "click" || action == "double" || action == "right" || action == "middle")
+            {
+                if (p.ContainsKey("x")) Win32.MoveMouse(x, y);
+                string btn = action == "right" ? "right" : (action == "middle" ? "middle" : "left");
+                int clicks = action == "double" ? 2 : GetInt(p, "clicks", 1);
+                Win32.Click(btn, clicks);
+                jw.Val("action", action);
+                jw.Val("button", btn);
+                jw.Val("clicks", clicks);
+                return;
+            }
+
+            if (action == "wheel")
+            {
+                int delta = GetInt(p, "delta", -120);
+                Win32.Wheel(delta);
+                jw.Val("action", "wheel");
+                jw.Val("delta", delta);
+                return;
+            }
+
+            if (action == "key")
+            {
+                string err;
+                byte[] keys = Win32.ParseCombo(GetStr(p, "keys", null), out err);
+                if (keys == null) throw new ArgumentException(err);
+                Win32.Hotkey(keys);
+                jw.Val("action", "key");
+                jw.Val("keys", GetStr(p, "keys", ""));
+                return;
+            }
+
+            if (action == "type")
+            {
+                string text = GetStr(p, "text", "");
+                if (!Win32.TypeAscii(text))
+                    throw new ArgumentException("含非 ASCII 字符，改用 /paste（走剪贴板粘贴，支持中文）");
+                jw.Val("action", "type");
+                jw.Val("chars", text.Length);
+                return;
+            }
+
+            throw new ArgumentException("未知 action: " + action + "（支持 move/click/double/right/middle/wheel/key/type）");
+        }
+
+        static void OpPaste(Dictionary<string, object> p, JsonWriter jw)
+        {
+            if (!ALLOW_CONTROL) throw new UnauthorizedAccessException("粘贴未开启。启动 agent 时加 --allow-control");
+
+            string text = GetStr(p, "text", "") ?? "";
+            string keep = Clip.GetText();          // 备份原剪贴板内容
+
+            if (!Clip.SetText(text)) throw new Exception("写剪贴板失败");
+            Thread.Sleep(150);
+            Win32.Hotkey(new byte[] { Win32.VK_CONTROL, 0x56 });   // Ctrl+V
+            Thread.Sleep(150);
+
+            bool restore = GetBool(p, "restore", true);
+            if (restore && keep != null) Clip.SetText(keep);
+
+            jw.Val("ok", true);
+            jw.Val("chars", text.Length);
+            jw.Val("restored", restore);
+        }
+
         // -------- /screenshot --------
         static void DoScreenshot(Dictionary<string, object> p, out byte[] png, out int w, out int h)
         {
             int maxWidth = GetInt(p, "max_width", 1600);
+            if (maxWidth < 200) maxWidth = 200;
+            if (maxWidth > 4000) maxWidth = 4000;
 
+            // hwnd 有值 -> 只截那个窗口所在的屏幕区域（不调用 PrintWindow，避免黑屏/DWM 兼容问题）
             Rectangle bounds = System.Windows.Forms.SystemInformation.VirtualScreen;
+            long hwndVal = GetLong(p, "hwnd", 0);
+            if (hwndVal != 0)
+            {
+                try
+                {
+                    var wi = new WinInfo();
+                    wi.Hwnd = new IntPtr(hwndVal);
+                    foreach (var x in Win32.ListWindows())
+                    {
+                        if (x.Hwnd == wi.Hwnd) { wi = x; break; }
+                    }
+                    if (wi.W > 4 && wi.H > 4)
+                        bounds = new Rectangle(wi.X, wi.Y, wi.W, wi.H);
+                }
+                catch { }
+            }
+
             using (var bmp = new Bitmap(bounds.Width, bounds.Height))
             {
                 using (var g = Graphics.FromImage(bmp))
@@ -1410,6 +2211,22 @@ namespace LanAgent
             return def;
         }
 
+        static long GetLong(Dictionary<string, object> p, string key, long def)
+        {
+            string s = GetStr(p, key, null);
+            if (s == null) return def;
+            long r;
+            if (long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out r)) return r;
+            object v;
+            if (p != null && p.TryGetValue(key, out v) && v != null)
+            {
+                if (v is long) return (long)v;
+                if (v is int) return (int)v;
+                if (v is double) return (long)(double)v;
+            }
+            return def;
+        }
+
         static bool GetBool(Dictionary<string, object> p, string key, bool def)
         {
             object v;
@@ -1438,11 +2255,16 @@ namespace LanAgent
             {
                 foreach (var kv in p)
                 {
+                    if (kv.Key.StartsWith("__", StringComparison.Ordinal)) continue;   // 内部字段（__body/__method）
                     if (!first) sb.Append(", ");
                     first = false;
                     sb.Append('"').Append(kv.Key).Append("\": ");
 
-                    if (kv.Value is List<object>)
+                    if (kv.Value is byte[])
+                    {
+                        sb.Append("\"<").Append(((byte[])kv.Value).Length).Append(" bytes>\"");
+                    }
+                    else if (kv.Value is List<object>)
                     {
                         sb.Append('[');
                         bool f2 = true;

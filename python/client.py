@@ -4,14 +4,14 @@
 LAN Agent 客户端 —— 用命令行远程查看/调试另一台机器
 
 示例：
-    python client.py --host 192.168.1.100 --token xxx info
-    python client.py --host 192.168.1.100 --token xxx ls "D:\\"
-    python client.py --host 192.168.1.100 --token xxx read "D:\\zstack\\a.c" --limit 80
-    python client.py --host 192.168.1.100 --token xxx grep "D:\\zstack" "Network Formation" --ext c
-    python client.py --host 192.168.1.100 --token xxx tail "D:\\build.log" -n 40
-    python client.py --host 192.168.1.100 --token xxx ps iar
-    python client.py --host 192.168.1.100 --token xxx shot screen.png
-    python client.py --host 192.168.1.100 --token xxx sh python --version
+    python client.py --host 10.7.80.21 --token xxx info
+    python client.py --host 10.7.80.21 --token xxx ls "D:\\"
+    python client.py --host 10.7.80.21 --token xxx read "D:\\zstack\\a.c" --limit 80
+    python client.py --host 10.7.80.21 --token xxx grep "D:\\zstack" "Network Formation" --ext c
+    python client.py --host 10.7.80.21 --token xxx tail "D:\\build.log" -n 40
+    python client.py --host 10.7.80.21 --token xxx ps iar
+    python client.py --host 10.7.80.21 --token xxx shot screen.png
+    python client.py --host 10.7.80.21 --token xxx sh python --version
 
 令牌也可用环境变量 LAN_AGENT_TOKEN，或写到 client_token.txt 自动读取。
 """

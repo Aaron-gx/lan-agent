@@ -1,6 +1,8 @@
-# LAN Agent C# 版
+# LAN Agent C# 版 v2.1
 
-局域网远程查看/调试工具。**单文件 exe、零依赖、无需管理员权限、删文件夹即彻底清除。**
+局域网/公网远程查看与调试工具。**单文件 exe、零依赖、无需管理员权限、删文件夹即彻底清除。**
+
+> v2.1 改了什么、为什么改，见 [../docs/升级说明-v2.1.md](../docs/升级说明-v2.1.md)。
 
 ## 为什么用 C# 版
 
@@ -37,29 +39,44 @@
 
 ```
 ==============================================================
-  LAN Agent 2.0  —— 局域网调试代理 (C#)
+  LAN Agent 2.1  —— 局域网调试代理 (C#)
 ==============================================================
   主机名   : J504-18
-  内网 IP  : 192.168.1.101
+  内网 IP  : 10.71.133.118
   监听     : 0.0.0.0:8765
-  令牌     : tu9wEbweRRZp_zCS_daGx-OUSrf3_CAx
+  令牌     : KX7M2QW9RTVHBNJ4YFSG3CDP
   命令执行 : 已开启（白名单）
   文件写入 : 关闭
+  剪贴板键鼠 : 关闭
   审计日志 : C:\Users\J504\Downloads\agent_audit.log
 --------------------------------------------------------------
 ```
 
-**记下 IP 和令牌。**
+**记下 IP 和令牌**（v2.1 起是 Crockford Base32，不含 `I L O U 0 1`，不会再抄错）。
 
 ### 你的机器：命令行
 
 ```cmd
-LANClient.exe --host 192.168.1.101 --token tu9wEbwe... info
+LANClient.exe --host 10.71.133.118 --token KX7M2QW9RTVHBNJ4YFSG3CDP info
+```
+
+### 公网模式（目标机在 NAT 后 / 跨网段）
+
+目标机主动连出到中转服务器：
+
+```cmd
+LANAgent.exe --mode tunnel --relay relay.example.com:8800 --relay-key <共享密钥> --allow-all
+```
+
+你这边加一个 `--agent <注册名>`，其余命令完全不变：
+
+```cmd
+LANClient.exe --host relay.example.com --port 8800 --agent j504-18 --token TOKEN info
 ```
 
 ### 你的机器：图形界面
 
-双击 `LANGui.exe` → 填 IP / 端口 / 令牌 → 点「连接」
+双击 `LANGui.exe` → 填 IP / 端口 / 令牌 → 点「连接」（仅支持局域网直连）
 
 界面有 5 个标签页：
 - **浏览文件** —— 双击目录进入，双击文件查看内容
@@ -102,7 +119,37 @@ LANClient.exe --host IP --token T sh python --version
 LANClient.exe --host IP --token T sh git status --cwd "D:\proj"
 ```
 
+### v2.1 新增命令
+
+```cmd
+:: 大文件分块传输（4MB 一片，带进度条和 SHA1 校验，断点续传）
+LANClient.exe --host IP --token T get "D:\big\a.iso" a.iso --resume
+LANClient.exe --host IP --token T put a.iso "D:\big\a.iso" --resume
+LANClient.exe --host IP --token T hash "D:\big\a.iso" --algo sha256
+
+:: 长任务不占连接（不受 120s 限制，边跑边看）
+LANClient.exe --host IP --token T job "tar -cf D:\a.tar -C D:\ proj"
+LANClient.exe --host IP --token T jobout <id>
+LANClient.exe --host IP --token T jobs
+LANClient.exe --host IP --token T kill <id>
+
+:: 目录与网络
+LANClient.exe --host IP --token T ls "D:\" --depth 2 --du --filter "*.cs;*.h"
+LANClient.exe --host IP --token T mkdir "D:\new"
+LANClient.exe --host IP --token T net          :: 网卡列表，虚拟卡会被标出来
+
+:: 剪贴板 / 窗口 / 键鼠（客户机需开 --allow-control）
+LANClient.exe --host IP --token T clip                  :: 读
+LANClient.exe --host IP --token T clip "要写进去的文字"   :: 写
+LANClient.exe --host IP --token T win chrome            :: 窗口列表
+LANClient.exe --host IP --token T focus chrome          :: 切前台
+LANClient.exe --host IP --token T mouse 800 600 --click
+LANClient.exe --host IP --token T type "mkdir test"     :: 仅 ASCII
+LANClient.exe --host IP --token T paste "D:\中文目录"     :: 中文走剪贴板
+```
+
 **省掉 --token**：把令牌写进 `client_token.txt`（和 exe 同目录），或设环境变量 `LAN_AGENT_TOKEN`。
+**公网模式**：加 `--host <relay IP> --port 8800 --agent <注册名>`，子命令不变。
 
 ---
 
@@ -112,11 +159,17 @@ LANClient.exe --host IP --token T sh git status --cwd "D:\proj"
 LANAgent.exe                          :: 只读模式（默认，最安全）
 LANAgent.exe --allow-exec             :: + 执行命令（白名单内）
 LANAgent.exe --allow-write            :: + 写文件
-LANAgent.exe --allow-all              :: 两者都开
+LANAgent.exe --allow-control          :: + 剪贴板/窗口/鼠标键盘
+LANAgent.exe --allow-all              :: 三者全开
 LANAgent.exe --port 8790              :: 换端口
 LANAgent.exe --exec-whitelist go,cargo :: 追加白名单程序
+LANAgent.exe --token KX7M2QW9...      :: 指定令牌（默认随机生成）
 LANAgent.exe --new-token              :: 重新生成令牌
 LANAgent.exe --help                   :: 完整帮助
+
+:: 公网模式
+LANAgent.exe --mode tunnel --relay relay.example.com:8800 --relay-key <密钥> ^
+             --name j504-18 --allow-all
 ```
 
 ### 防火墙（只需一次）
@@ -140,20 +193,28 @@ LANAgent.exe --delete-firewall
 
 | 措施 | 说明 |
 |---|---|
-| **令牌鉴权** | 所有请求校验 `X-Auth-Token`，常量时间比较防时序攻击 |
+| **令牌鉴权** | 所有请求校验令牌，常量时间比较防时序攻击；优先 `Authorization: Bearer`，其次 `X-Auth-Token`，最后才 `?token=`（会进代理日志） |
+| **令牌不可混淆** | Crockford Base32（去掉 `I L O U 0 1`），24 位 ≈ 120 bit 熵 |
+| **令牌加密落盘** | DPAPI（当前用户密钥）；拷到别的机器解不开时给中文提示并降级明文 |
 | **默认只读** | 不加参数启动**完全不能执行命令** |
+| **权限分级** | 只读 / +exec / +write / +control，`--allow-all` 才全开 |
 | **命令白名单** | 22 个程序，`argv[0]` 精确匹配；`del`/`format` 被拒 |
 | **写入备份** | 覆盖已有文件前自动备份为 `.bak_yyyyMMdd_HHmmss` |
+| **爆破可见** | 令牌错误次数累计、递增延迟、第 3 次控制台告警；`/info` 暴露 `security` 字段 |
 | **审计日志** | 每次操作记录 时间/IP/成败/动作/参数 |
-| **仅监听局域网** | 不做外网穿透（tunnel 模式本期未实现） |
+| **公网列表要密钥** | relay 的 `/a/x` 必须带 `?key=`，否则只能看到在线数量 |
 
 **使用边界**：只在自有或获授权的机器上运行，只在可信网络使用。不用时关闭窗口，删除文件夹即彻底清除。
+公网模式仍是明文 HTTP，需要保密请前置 TLS。
 
 ---
 
 ## 与 Python 版的差异
 
-完全兼容，但有几点改进：
+**基础 9 个接口完全兼容**（info/ls/read/grep/head_tail/processes/screenshot/exec/write），客户端可互换。
+v2.1 新加的 14 个接口 Python 版**没有实现**，用 Python 服务端时这些命令会返回 `未知操作`。
+
+基础接口上的细节差异：
 
 | 项 | Python 版 | C# 版 |
 |---|---|---|
@@ -164,8 +225,8 @@ LANAgent.exe --delete-firewall
 | `client_token.txt` | PyInstaller 临时目录（bug） | **exe 同目录**（已修） |
 | `grep --case` | 无效（`"False"` 为真值） | 有效 |
 | `Write` 备份 | `copy2` | `File.Copy` |
-
-**接口、JSON 结构、字段名、编码标签全部一致**，客户端可互换。
+| 令牌字符集 | UUID 风格（含 `l/I/0/O`） | Crockford Base32 |
+| 令牌落盘 | 明文 | DPAPI 加密 |
 
 ---
 
@@ -178,6 +239,17 @@ build.bat
 ```
 
 会生成三个 exe。只需 .NET Framework 4.0 编译器（Windows 自带），**不需要装 Visual Studio**。
+
+编译顺序（`build.bat` 里已写好）：
+
+```
+LANAgent.exe  ← Common.cs + Extra.cs + Agent.cs + Tunnel.cs
+LANClient.exe ← Common.cs + Extra.cs + Client.cs  (/r:System.Windows.Forms.dll)
+LANGui.exe    ← Common.cs + Gui.cs + GuiMain.cs
+```
+
+`Extra.cs` 是新文件（v2.1），装着令牌、哈希、剪贴板、窗口、作业、网卡这些底层原语，
+这样 `Agent.cs` 的改动可以保持最小。
 
 ---
 
@@ -192,7 +264,18 @@ build.bat
 3. 客户机自测：`LANClient.exe --host 127.0.0.1 --token T info`
 
 **Q: 提示 unauthorized？**
-令牌不对。看客户机的 `agent_token.txt`，或 `启动代理.bat` 选 [5] 重新生成。
+令牌不对。看客户机窗口打印的令牌，或 `启动代理.bat` 选 [5] 重新生成。
+v2.1 起 `agent_token.txt` 是 DPAPI 加密的（拷到别的机器解不开），**要看令牌就看窗口或重新生成**。
+
+**Q: 公网模式一直重连？**
+先看 relay 日志。v2.1 的 Agent 在注册成功后失败会 1s 重试，如果日志里持续「上线/下线」交替，
+多半是 `--relay-key` 不匹配（relay 会回 `{"ok":false,"error":"invalid key"}`，Agent 会打印「注册被拒」）。
+
+**Q: 拉大文件很慢 / 中断了？**
+用 `get --resume`，断了重跑会从已有字节处继续。单块 4MB，十六进制约 120 个请求/GB。
+
+**Q: 中文粘不进去？**
+`type` 走的是 `keybd_event`，只能 ASCII。中文用 `paste`——它会写远端剪贴板再发 Ctrl+V。
 
 **Q: 窗口一闪就没了？**
 说明启动失败。用命令行运行看错误：
@@ -213,8 +296,10 @@ exe 内部统一 UTF-8。若在 Git Bash 下 `curl` 输出乱码，是终端编�
 
 ```
 csharp\
-├── Common.cs         共用层（JSON/HTTP/编码探测）
+├── Common.cs         共用层（JSON/HTTP/编码探测/分块收发）
+├── Extra.cs          底层原语（令牌/DPAPI/哈希/剪贴板/窗口/作业/网卡）
 ├── Agent.cs          服务端
+├── Tunnel.cs         公网隧道客户端
 ├── Client.cs         命令行客户端
 ├── Gui.cs            WinForms 界面
 ├── GuiMain.cs        GUI 入口
@@ -225,8 +310,9 @@ csharp\
 └── LANGui.exe        图形界面（生成）
 
 运行时自动生成（同 exe 目录）：
-  agent_token.txt     访问令牌（服务端）
+  agent_token.txt     访问令牌（服务端，DPAPI 加密）
   agent_audit.log     审计日志（服务端）
+  jobs\               异步作业的输出文件（服务端）
   client_token.txt    可选（客户端自动读令牌）
   gui_last.txt        可选（GUI 记住上次输入）
   shots\              截图目录（GUI）
