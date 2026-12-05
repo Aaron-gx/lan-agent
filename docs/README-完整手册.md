@@ -11,7 +11,7 @@
   你 ──HTTP──> 客户机 LANAgent（监听 8765）
 
 【公网模式 tunnel】
-  客户机 LANAgent ──主动连出──> 阿里云 Relay:8800 <──你── 
+  客户机 LANAgent ──主动连出──> Relay 服务器:8800 <──你── 
                                   (relay.example.com)
 ```
 
@@ -63,40 +63,40 @@ LANClient.exe --host relay.example.com --port 8800 --agent 客户机名字 --tok
 手写 curl 也可以：
 
 ```cmd
-:: 假设目标机注册名是 "j504-18"，你的令牌是 TOKEN
+:: 假设目标机注册名是 "pc-01"，你的令牌是 TOKEN
 
 :: 机器信息
-curl "http://relay.example.com:8800/a/j504-18/info?token=%TOKEN%"
+curl "http://relay.example.com:8800/a/pc-01/info?token=%TOKEN%"
 
 :: 列目录
-curl "http://relay.example.com:8800/a/j504-18/ls?token=%TOKEN%&path=D:\"
+curl "http://relay.example.com:8800/a/pc-01/ls?token=%TOKEN%&path=D:\"
 
 :: 读文件
-curl "http://relay.example.com:8800/a/j504-18/read?token=%TOKEN%&path=D:\a.c&offset=100&limit=50"
+curl "http://relay.example.com:8800/a/pc-01/read?token=%TOKEN%&path=D:\a.c&offset=100&limit=50"
 
 :: 搜索
-curl "http://relay.example.com:8800/a/j504-18/grep?token=%TOKEN%&path=D:\&pattern=xxx&ext=c,h"
+curl "http://relay.example.com:8800/a/pc-01/grep?token=%TOKEN%&path=D:\&pattern=xxx&ext=c,h"
 
 :: 进程
-curl "http://relay.example.com:8800/a/j504-18/processes?token=%TOKEN%&filter=iar"
+curl "http://relay.example.com:8800/a/pc-01/processes?token=%TOKEN%&filter=iar"
 
 :: 截图（返回 PNG，重定向保存）
-curl -o shot.png "http://relay.example.com:8800/a/j504-18/screenshot?token=%TOKEN%"
+curl -o shot.png "http://relay.example.com:8800/a/pc-01/screenshot?token=%TOKEN%"
 
 :: 执行命令（POST）
-curl -X POST "http://relay.example.com:8800/a/j504-18/exec" ^
+curl -X POST "http://relay.example.com:8800/a/pc-01/exec" ^
   -H "X-Auth-Token: %TOKEN%" -H "Content-Type: application/json" ^
   -d "{\"argv\":[\"python\",\"--version\"]}"
 
 :: 分块下载（第 0 片，8MB）
-curl -o part0.bin "http://relay.example.com:8800/a/j504-18/download?token=%TOKEN%&path=D:\a.iso&offset=0&len=8388608"
+curl -o part0.bin "http://relay.example.com:8800/a/pc-01/download?token=%TOKEN%&path=D:\a.iso&offset=0&len=8388608"
 
 :: 查看当前在线的 Agent（v2.1 起必须带 key）
 curl "http://relay.example.com:8800/a/x?key=%RELAY_KEY%"
 
 :: 运行统计 / 踢下线（v2.1 新增）
 curl "http://relay.example.com:8800/a/_admin/stats?key=%RELAY_KEY%"
-curl "http://relay.example.com:8800/a/_admin/kick?key=%RELAY_KEY%&name=j504-18"
+curl "http://relay.example.com:8800/a/_admin/kick?key=%RELAY_KEY%&name=pc-01"
 ```
 
 **GUI 用户**：`LANGui.exe` 目前只支持局域网直连。
@@ -141,13 +141,13 @@ LANAgent.exe --help                 :: 帮助
 ## 四、服务器端（已部署，无需管理）
 
 ```bash
-# 位置: 阿里云 relay.example.com
+# 位置: relay.example.com（自行部署）
 # 服务: lanrelay.service（systemd，开机自启）
 # 端口: 8800（TCP，安全组已放行）
 # 代码: /opt/lanrelay/relay.py
 # 日志: /var/log/lanrelay.log
 
-# 常用运维命令（SSH: ssh inst1）
+# 常用运维命令（SSH: ssh <your-server>）
 systemctl status lanrelay       # 状态
 systemctl restart lanrelay      # 重启（会断开所有 Agent 连接）
 tail -f /var/log/lanrelay.log   # 实时日志
@@ -181,7 +181,7 @@ tail -f /var/log/lanrelay.log   # 实时日志
 | 场景 | 成功率 | 中位延迟 |
 |---|---|---|
 | 局域网直连 | 20/20 | <5ms |
-| 公网直连（阿里云中转） | 25/25 | **76ms** |
+| 公网直连（经中转） | 25/25 | **76ms** |
 | 公网 10 并发 | 10/10 | 383ms 总耗时 |
 
 ---
@@ -229,7 +229,7 @@ _lan_agent\
 │   ├── LANGui.exe         图形界面（仅局域网）
 │   ├── build.bat          一键编译
 │   └── 启动代理.bat        启动菜单
-├── relay-server\relay\   ← 公网中转（已部署到阿里云）
+├── relay-server\relay\   ← 公网中转服务（自行部署）
 │   ├── relay.py           v2.1：鉴权 / 探活 / 大文件
 │   ├── test_relay.py      自测 11 项
 │   └── test_ping.py       自测 7 项

@@ -122,7 +122,7 @@ namespace LanAgent
             Console.WriteLine("  --host <ip>      目标机器 IP（必填）");
             Console.WriteLine("  --port <n>       端口（默认 8765）");
             Console.WriteLine("  --agent <name>   公网模式：填 relay 地址 + 目标机注册名");
-            Console.WriteLine("                   例: --host relay.example.com --port 8800 --agent j504-18");
+            Console.WriteLine("                   例: --host relay.example.com --port 8800 --agent pc-01");
             Console.WriteLine("  --token <t>      访问令牌（或 LAN_AGENT_TOKEN / client_token.txt）");
             Console.WriteLine("  --raw            输出原始 JSON");
             Console.WriteLine("  --save <file>    把 JSON 保存到文件");

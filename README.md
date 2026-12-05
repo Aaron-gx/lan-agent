@@ -123,7 +123,7 @@ LANClient.exe --host 192.168.1.101 --token xxx tail "D:\build.log" -n 60
 
 对应的客户端子命令：`get put hash mkdir net job jobout jobs kill clip win focus mouse type paste`。
 
-逐条改动原因（十个实战问题的复盘）见 [docs/升级说明-v2.1.md](docs/升级说明-v2.1.md)。
+逐条改动原因（十类典型问题的复盘）见 [docs/升级说明-v2.1.md](docs/升级说明-v2.1.md)。
 
 ## 安全设计
 

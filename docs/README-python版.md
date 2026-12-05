@@ -11,7 +11,7 @@
 窗口会打印类似：
 
 ```
-  主机名   : J504-PC
+  主机名   : PC-01
   内网 IP  : 10.7.80.55
   监听     : 0.0.0.0:8765
   令牌     : 1cBOztlnwIZoIneMAg7uHfvhpFntLS2O

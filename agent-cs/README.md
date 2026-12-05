@@ -41,14 +41,14 @@
 ==============================================================
   LAN Agent 2.1  —— 局域网调试代理 (C#)
 ==============================================================
-  主机名   : J504-18
+  主机名   : PC-01
   内网 IP  : 10.71.133.118
   监听     : 0.0.0.0:8765
   令牌     : KX7M2QW9RTVHBNJ4YFSG3CDP
   命令执行 : 已开启（白名单）
   文件写入 : 关闭
   剪贴板键鼠 : 关闭
-  审计日志 : C:\Users\J504\Downloads\agent_audit.log
+  审计日志 : C:\Users\Public\Downloads\agent_audit.log
 --------------------------------------------------------------
 ```
 
@@ -71,7 +71,7 @@ LANAgent.exe --mode tunnel --relay relay.example.com:8800 --relay-key <共享密
 你这边加一个 `--agent <注册名>`，其余命令完全不变：
 
 ```cmd
-LANClient.exe --host relay.example.com --port 8800 --agent j504-18 --token TOKEN info
+LANClient.exe --host relay.example.com --port 8800 --agent pc-01 --token TOKEN info
 ```
 
 ### 你的机器：图形界面
@@ -169,7 +169,7 @@ LANAgent.exe --help                   :: 完整帮助
 
 :: 公网模式
 LANAgent.exe --mode tunnel --relay relay.example.com:8800 --relay-key <密钥> ^
-             --name j504-18 --allow-all
+             --name pc-01 --allow-all
 ```
 
 ### 防火墙（只需一次）
